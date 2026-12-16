@@ -1,8 +1,9 @@
 const CONFIG_EDGE_CACHE_TTL_MS = 30000;
 const LIVE_EDGE_CACHE_TTL_MS = 60000;
 // 空闲超过新鲜期后仍先返回旧正文并后台刷新，避免低访问频率下每次下载都冷启动。
-// 配置旧正文保留 30 分钟；直播内容变化更快，只保留 5 分钟。
-const CONFIG_EDGE_STALE_TTL_MS = 30 * 60 * 1000;
+// 配置旧正文保留 24 小时，保证隔天首次打开也能立即返回并后台刷新；
+// 直播内容变化更快，只保留 5 分钟。
+const CONFIG_EDGE_STALE_TTL_MS = 24 * 60 * 60 * 1000;
 const LIVE_EDGE_STALE_TTL_MS = 5 * 60 * 1000;
 const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
 const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';

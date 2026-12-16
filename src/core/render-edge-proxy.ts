@@ -7,6 +7,8 @@ import {
 
 export const DEFAULT_RENDER_EDGE_HOST = 'box.176111.xyz';
 export const DEFAULT_RENDER_UPSTREAM_ORIGIN = 'https://box666.onrender.com';
+const RENDER_WARMUP_PATH = '/version';
+const RENDER_WARMUP_TIMEOUT_MS = 25000;
 
 const HOP_BY_HOP_HEADERS = [
   'connection',
@@ -65,8 +67,39 @@ export interface RenderEdgeProxyOptions extends ConfigEdgeCacheOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface RenderWarmupOptions {
+  upstreamOrigin?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
 function normalizeOrigin(origin: string): string {
   return origin.replace(/\/+$/, '');
+}
+
+export async function warmRenderUpstream(
+  options: RenderWarmupOptions = {},
+): Promise<boolean> {
+  const upstreamOrigin = normalizeOrigin(
+    options.upstreamOrigin || DEFAULT_RENDER_UPSTREAM_ORIGIN,
+  );
+  const fetchImpl = options.fetchImpl || fetch;
+  const timeoutMs = options.timeoutMs ?? RENDER_WARMUP_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(`${upstreamOrigin}${RENDER_WARMUP_PATH}`, {
+      method: 'GET',
+      headers: { 'cache-control': 'no-cache' },
+      signal: controller.signal,
+    });
+    await response.arrayBuffer().catch(() => undefined);
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function isRenderEdgeHostname(

@@ -22,6 +22,7 @@ const {
   handleRenderEdgeRequest,
   isRenderEdgeHostname,
   isRenderEdgeRequest,
+  warmRenderUpstream,
 } = require(outfile);
 
 function assert(condition, message) {
@@ -81,6 +82,37 @@ async function flush(context) {
     !isRenderEdgeRequest(new Request('https://tvbox.176111.xyz/config-full.json')),
     'TVBox Worker requests must not be treated as Render edge requests',
   );
+
+  {
+    const seen = [];
+    const ok = await warmRenderUpstream({
+      fetchImpl: async (url, init) => {
+        seen.push({ url, init });
+        return new Response('{"version":"test"}', { status: 200 });
+      },
+    });
+    assert(ok === true, 'Render warmup must report success for HTTP 200');
+    assert(seen.length === 1, 'Render warmup must issue one request');
+    assert(seen[0].url === 'https://box666.onrender.com/version',
+      'Render warmup must target the Render origin version endpoint');
+    assert(seen[0].init.method === 'GET', 'Render warmup must use GET');
+    assert(seen[0].init.headers['cache-control'] === 'no-cache',
+      'Render warmup must bypass cache');
+    assert(seen[0].init.signal instanceof AbortSignal,
+      'Render warmup must bound the request with an abort signal');
+
+    const failed = await warmRenderUpstream({
+      fetchImpl: async () => new Response('unavailable', { status: 503 }),
+    });
+    assert(failed === false, 'Render warmup must report failure for non-200 responses');
+
+    const errored = await warmRenderUpstream({
+      fetchImpl: async () => {
+        throw new Error('network down');
+      },
+    });
+    assert(errored === false, 'Render warmup must swallow network errors');
+  }
 
   {
     const cache = new MemoryEdgeCache();

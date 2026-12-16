@@ -354,6 +354,46 @@ async function flush(context) {
     const context = createContext();
     let now = 1000;
     let calls = 0;
+    const compute = async () => new Response('day-old-body-' + (++calls), {
+      status: 200,
+      headers: { ETag: '"day-' + calls + '"' },
+    });
+
+    await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    await flush(context);
+    now += 12 * 60 * 60 * 1000;
+
+    const stale = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(stale.status === 200 && await stale.text() === 'day-old-body-1',
+      'config edge cache must still serve the last good body after long idle');
+    await flush(context);
+    assert(calls === 2, 'long-idle config cache must refresh in the background');
+
+    const fresh = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now + 100 },
+    );
+    assert(await fresh.text() === 'day-old-body-2',
+      'background refresh after long idle must replace the stale config');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
     const compute = async () => {
       calls++;
       return new Response('expired-body-' + calls, {

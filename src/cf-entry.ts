@@ -11,7 +11,7 @@ import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
 import { serveConfigWithEdgeCache } from './core/config-edge-cache';
-import { handleRenderEdgeRequest, isRenderEdgeRequest } from './core/render-edge-proxy';
+import { handleRenderEdgeRequest, isRenderEdgeRequest, warmRenderUpstream } from './core/render-edge-proxy';
 import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
 import { currentAggregationPhase } from './core/logger';
 import {
@@ -83,6 +83,7 @@ function buildConfig(env: CfEnv): AppConfig {
 }
 
 const QUALITY_CHUNK_SIZE = 40;
+const RENDER_WARMUP_CRON = '*/5 * * * *';
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -367,7 +368,15 @@ export default {
     );
   },
 
-  async scheduled(_event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
+    if (event.cron === RENDER_WARMUP_CRON) {
+      // 保活 Render 免费实例，避免直连 box.176111.xyz 时遇到休眠冷启动。
+      if (!(await warmRenderUpstream())) {
+        console.warn('[scheduled] Render warmup failed');
+      }
+      return;
+    }
+
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
