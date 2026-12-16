@@ -7,7 +7,9 @@ import {
 
 export const DEFAULT_RENDER_EDGE_HOST = 'box.176111.xyz';
 export const DEFAULT_RENDER_UPSTREAM_ORIGIN = 'https://box666.onrender.com';
+export const DEFAULT_TVGATE_UPSTREAM_ORIGIN = 'https://tvgate.onrender.com';
 const RENDER_WARMUP_PATH = '/version';
+const TVGATE_WARMUP_PATH = '/healthz';
 const RENDER_WARMUP_TIMEOUT_MS = 25000;
 
 const HOP_BY_HOP_HEADERS = [
@@ -83,12 +85,28 @@ export async function warmRenderUpstream(
   const upstreamOrigin = normalizeOrigin(
     options.upstreamOrigin || DEFAULT_RENDER_UPSTREAM_ORIGIN,
   );
+  return warmUpstreamEndpoint(`${upstreamOrigin}${RENDER_WARMUP_PATH}`, options);
+}
+
+export async function warmTvgateUpstream(
+  options: RenderWarmupOptions = {},
+): Promise<boolean> {
+  const upstreamOrigin = normalizeOrigin(
+    options.upstreamOrigin || DEFAULT_TVGATE_UPSTREAM_ORIGIN,
+  );
+  return warmUpstreamEndpoint(`${upstreamOrigin}${TVGATE_WARMUP_PATH}`, options);
+}
+
+async function warmUpstreamEndpoint(
+  url: string,
+  options: RenderWarmupOptions,
+): Promise<boolean> {
   const fetchImpl = options.fetchImpl || fetch;
   const timeoutMs = options.timeoutMs ?? RENDER_WARMUP_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(`${upstreamOrigin}${RENDER_WARMUP_PATH}`, {
+    const response = await fetchImpl(url, {
       method: 'GET',
       headers: { 'cache-control': 'no-cache' },
       signal: controller.signal,

@@ -23,6 +23,7 @@ const {
   isRenderEdgeHostname,
   isRenderEdgeRequest,
   warmRenderUpstream,
+  warmTvgateUpstream,
 } = require(outfile);
 
 function assert(condition, message) {
@@ -112,6 +113,45 @@ async function flush(context) {
       },
     });
     assert(errored === false, 'Render warmup must swallow network errors');
+
+    const gatewaySeen = [];
+    const gatewayOk = await warmTvgateUpstream({
+      fetchImpl: async (url, init) => {
+        gatewaySeen.push({ url, init });
+        return new Response('{"ok":true}', { status: 200 });
+      },
+    });
+    assert(gatewayOk === true, 'Render gateway warmup must report success for HTTP 200');
+    assert(gatewaySeen.length === 1, 'Render gateway warmup must issue one request');
+    assert(gatewaySeen[0].url === 'https://tvgate.onrender.com/healthz',
+      'Render gateway warmup must target the gateway health endpoint');
+    assert(gatewaySeen[0].init.method === 'GET', 'Render gateway warmup must use GET');
+    assert(gatewaySeen[0].init.headers['cache-control'] === 'no-cache',
+      'Render gateway warmup must bypass cache');
+
+    const [renderIsolated, gatewayIsolated] = await Promise.all([
+      warmRenderUpstream({
+        fetchImpl: async () => {
+          throw new Error('render down');
+        },
+      }),
+      warmTvgateUpstream({
+        fetchImpl: async () => new Response('{"ok":true}', { status: 200 }),
+      }),
+    ]);
+    assert(renderIsolated === false && gatewayIsolated === true,
+      'one failed warmup must not block the other Render service');
+
+    const [renderUp, gatewayDown] = await Promise.all([
+      warmRenderUpstream({
+        fetchImpl: async () => new Response('{"version":"test"}', { status: 200 }),
+      }),
+      warmTvgateUpstream({
+        fetchImpl: async () => new Response('unavailable', { status: 503 }),
+      }),
+    ]);
+    assert(renderUp === true && gatewayDown === false,
+      'gateway warmup failure must not change Render warmup success');
   }
 
   {
