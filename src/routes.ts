@@ -1551,9 +1551,9 @@ export function createApp(deps: AppDeps): Hono {
       }
     }
 
-    // CF 请求线程不执行全量直播重建。旧缓存已失效时先快速返回空文本，
-    // 由 waitUntil 后台刷新，避免一次冷请求直接耗尽 Worker 资源并返回 503/1102。
-    if (config.workerBaseUrl && deps.triggerLiveRebuild) {
+    // 支持的运行时不阻塞客户端下载：旧缓存已失效时先返回空文本，再由
+    // waitUntil 或 Node 后台任务去重重建，避免冷请求等待全量直播源。
+    if (deps.triggerLiveRebuild) {
       const rebuildTask = Promise.resolve()
         .then(() => deps.triggerLiveRebuild!('live-request-recovery'))
         .catch((error: unknown) => {

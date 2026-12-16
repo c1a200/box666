@@ -516,6 +516,7 @@ const {
   parseLiveCandidatePool,
   formatAggregatedLiveGroupsAsTxt,
   parseLiveGroupsFromTxt,
+  liveUrlSourceLabel,
   reorderGroupsBySourcePriority,
   serializeLiveCandidatePool,
   normalizeSourceLabelKey,
@@ -597,6 +598,60 @@ const hashLabeledGroups = [{
 assert(
   extractUrlsForSourceLabels(hashLabeledGroups, new Set([normalizeSourceLabelKey('源A#aaaaaaaa')])).length === 1,
   'runtime #source-label form must be parsed without treating the whole hash as a bare URL',
+);
+
+// TXT 中线路分隔符是 #，因此 $ 后的源标签必须转义，避免短哈希被客户端当成伪线路。
+const escapedLabelTxt = formatAggregatedLiveGroupsAsTxt([
+  ...mergedGroups,
+  {
+    group: '央视',
+    channels: [{
+      name: 'CCTV-Percent',
+      urls: ['http://percent.example/live$源%23A#12345678'],
+    }],
+  },
+]);
+for (const line of escapedLabelTxt.split('\n')) {
+  const comma = line.indexOf(',');
+  if (comma <= 0 || line.slice(comma + 1) === '#genre#') continue;
+  const fragments = line.slice(comma + 1).split('#').filter(Boolean);
+  assert(
+    fragments.length > 0 && fragments.every((fragment) => /^https?:\/\//i.test(fragment)),
+    'every TXT fragment after splitting on # must start with an HTTP URL: ' + line,
+  );
+  assert(
+    fragments.every((fragment) => !/^[0-9a-f]{8,64}(?:-\d+)?$/i.test(fragment)),
+    'source hashes must not leak as orphan TXT routes',
+  );
+}
+const escapedLabelParsed = parseLiveGroupsFromTxt(escapedLabelTxt);
+const cctvEscapedUrls = escapedLabelParsed
+  .flatMap((group) => group.channels)
+  .find((channel) => channel.name === 'CCTV-1')
+  .urls;
+assert(
+  cctvEscapedUrls.some((url) => url.endsWith('$源A#aaaaaaaa'))
+    && cctvEscapedUrls.some((url) => url.endsWith('$源B#bbbbbbbb')),
+  'parseLiveGroupsFromTxt must restore escaped source labels',
+);
+assert(
+  liveUrlSourceLabel(cctvEscapedUrls.find((url) => url.includes('源A')) || '') === '源A#aaaaaaaa',
+  'escaped labels must remain usable by source filtering and speed matching',
+);
+const percentEscapedUrl = escapedLabelParsed
+  .flatMap((group) => group.channels)
+  .find((channel) => channel.name === 'CCTV-Percent')
+  .urls[0];
+assert(
+  percentEscapedUrl.endsWith('$源%23A#12345678') && liveUrlSourceLabel(percentEscapedUrl) === '源%23A#12345678',
+  'literal percent escapes in a source label must round-trip without double decoding',
+);
+const legacyRuntimeTxt = '央视,#genre#\nCCTV-1,http://legacy-a.example/live$源A#aaaaaaaa#http://legacy-b.example/live$源B#bbbbbbbb';
+const legacyRuntimeParsed = parseLiveGroupsFromTxt(legacyRuntimeTxt);
+assert(
+  legacyRuntimeParsed[0].channels[0].urls.length === 2
+    && legacyRuntimeParsed[0].channels[0].urls[0].endsWith('$源A#aaaaaaaa'),
+  'legacy runtime TXT with raw # in source labels must remain parseable',
 );
 
 // 频道级最终下发：只允许当前版本已验真线路，未知/TCP/失败线路不得凑数。

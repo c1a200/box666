@@ -10,6 +10,7 @@ COPY package*.json ./
 RUN npm ci --ignore-scripts --registry https://registry.npmmirror.com && \
     npm rebuild esbuild better-sqlite3
 COPY . .
+ENV GIT_COMMIT=${GIT_COMMIT}
 RUN npm run build:node
 
 RUN npm prune --omit=dev --ignore-scripts

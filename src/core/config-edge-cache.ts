@@ -1,10 +1,14 @@
 const CONFIG_EDGE_CACHE_TTL_MS = 30000;
+const LIVE_EDGE_CACHE_TTL_MS = 60000;
 // 空闲超过新鲜期后仍先返回旧正文并后台刷新，避免低访问频率下每次下载都冷启动。
-// 旧正文保留 30 分钟，限制跨实例缓存失效时可能读到旧配置的时间。
+// 配置旧正文保留 30 分钟；直播内容变化更快，只保留 5 分钟。
 const CONFIG_EDGE_STALE_TTL_MS = 30 * 60 * 1000;
+const LIVE_EDGE_STALE_TTL_MS = 5 * 60 * 1000;
 const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
 const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';
 const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json))?\/?)$/;
+const LIVE_AGGREGATE_PATH_RE = /^(?:\/(?:live|lives|live-config)|\/auth\/[^/]+\/(?:live|lives|live-config))\/?$/;
+const CACHEABLE_LIVE_STATES = new Set(['ready', 'runtime-cache', 'rebuilt']);
 
 export interface EdgeResponseCache {
   match(request: Request): Promise<Response | undefined>;
@@ -25,10 +29,21 @@ export interface ConfigEdgeCacheOptions {
 
 type ConfigCompute = (request?: Request) => Response | Promise<Response>;
 
+export function isLiveAggregateEdgeCacheableRequest(request: Request): boolean {
+  if (request.method !== 'GET') return false;
+  try {
+    return LIVE_AGGREGATE_PATH_RE.test(new URL(request.url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+// 保留旧导出名以兼容调用方；当前覆盖启动配置和聚合直播入口。
 export function isConfigEdgeCacheableRequest(request: Request): boolean {
   if (request.method !== 'GET') return false;
   try {
-    return CONFIG_PATH_RE.test(new URL(request.url).pathname);
+    const pathname = new URL(request.url).pathname;
+    return CONFIG_PATH_RE.test(pathname) || LIVE_AGGREGATE_PATH_RE.test(pathname);
   } catch {
     return false;
   }
@@ -118,6 +133,23 @@ function cacheableResponse(
   });
 }
 
+async function isCacheableOriginResponse(
+  request: Request,
+  response: Response,
+): Promise<boolean> {
+  if (response.status !== 200) return false;
+  if (!isLiveAggregateEdgeCacheableRequest(request)) return true;
+
+  const state = (response.headers.get('X-Live-Source-State') || '').trim().toLowerCase();
+  if (!CACHEABLE_LIVE_STATES.has(state)) return false;
+  try {
+    const body = await response.clone().text();
+    return body.trim().length > 0 && body.includes('#genre#');
+  } catch {
+    return false;
+  }
+}
+
 function responseFromCache(
   request: Request,
   cached: Response,
@@ -161,7 +193,7 @@ function refreshCacheInBackground(
   let task!: Promise<void>;
   task = (async () => {
     const response = await compute(refreshRequest);
-    if (response.status !== 200) {
+    if (!(await isCacheableOriginResponse(refreshRequest, response))) {
       try {
         await response.body?.cancel();
       } catch {
@@ -192,8 +224,10 @@ export async function serveConfigWithEdgeCache(
   if (!cache) return compute(request);
 
   const now = options.now || Date.now;
-  const ttlMs = options.ttlMs ?? CONFIG_EDGE_CACHE_TTL_MS;
-  const staleMs = options.staleWhileRevalidateMs ?? CONFIG_EDGE_STALE_TTL_MS;
+  const liveAggregate = isLiveAggregateEdgeCacheableRequest(request);
+  const ttlMs = options.ttlMs ?? (liveAggregate ? LIVE_EDGE_CACHE_TTL_MS : CONFIG_EDGE_CACHE_TTL_MS);
+  const staleMs = options.staleWhileRevalidateMs
+    ?? (liveAggregate ? LIVE_EDGE_STALE_TTL_MS : CONFIG_EDGE_STALE_TTL_MS);
   const cacheRequest = new Request(configEdgeCacheUrl(request), { method: 'GET' });
 
   try {
@@ -224,7 +258,7 @@ export async function serveConfigWithEdgeCache(
   }
 
   const response = await compute(request);
-  if (response.status !== 200) return response;
+  if (!(await isCacheableOriginResponse(request, response))) return response;
 
   const cacheable = cacheableResponse(response, now(), ttlMs, staleMs);
   const putTask = cache.put(cacheRequest, cacheable).catch(() => undefined);

@@ -57,6 +57,7 @@ const UPSTREAM_RESPONSE_HEADERS_TO_STRIP = [
   'cf-polished',
   'cf-ray',
   'rndr-id',
+  'x-render-origin-server',
 ];
 
 export interface RenderEdgeProxyOptions extends ConfigEdgeCacheOptions {

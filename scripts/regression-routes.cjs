@@ -1809,6 +1809,27 @@ async function readSites(response) {
     await new Promise((resolve) => setImmediate(resolve));
     assert(cfRebuildReasons.length === 1 && cfRebuildReasons[0] === 'live-request-recovery',
       'CF cold /live must schedule one deduplicated background rebuild');
+
+    const renderRebuildReasons = [];
+    const renderColdLive = makeApp({
+      mergedConfig: { sites: mergedConfig.sites, lives: [] },
+      liveMergeMode: 'merged',
+      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      deps: {
+        triggerLiveRebuild: async (reason) => {
+          renderRebuildReasons.push(reason);
+          return { ok: true };
+        },
+      },
+    });
+    const renderColdResponse = await renderColdLive.app.request('https://render.example/live');
+    assert(renderColdResponse.status === 200 && await renderColdResponse.text() === '',
+      'Render cold /live must return immediately with an empty body while rebuilding');
+    assert(renderColdResponse.headers.get('x-live-source-state') === 'rebuilding',
+      'Render cold /live must report rebuilding while background work runs');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(renderRebuildReasons.length === 1 && renderRebuildReasons[0] === 'live-request-recovery',
+      'Render cold /live must schedule its background rebuild');
   }
 
   {

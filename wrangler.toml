@@ -9,7 +9,7 @@ workers_dev = true
 routes = [
   { pattern = "tvbox.176111.xyz", zone_name = "176111.xyz", custom_domain = true },
   # Render 入口必须由 Worker 接管，否则同域 CNAME 直连 Render 会绕过边缘缓存
-  { pattern = "box.176111.xyz", zone_name = "176111.xyz", custom_domain = true }
+  { pattern = "box.176111.xyz/*", zone_name = "176111.xyz" }
 ]
 
 [triggers]

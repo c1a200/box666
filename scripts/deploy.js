@@ -18,6 +18,7 @@ const injectedCommit = [
   process.env.VERCEL_GIT_COMMIT_SHA,
 ]
   .map((value) => (value || '').trim())
+  .filter((value) => value && value.toLowerCase() !== 'unknown')
   .find(Boolean)
   ?.slice(0, 7) || '';
 if (injectedCommit) {

@@ -69,15 +69,21 @@ async function flush(context) {
       'https://box.example/auth/code-a/',
       'https://box.example/auth/code-a/index.json',
       'https://box.example/auth/code-a/config-full.json',
+      'https://box.example/live',
+      'https://box.example/lives',
+      'https://box.example/live-config',
+      'https://box.example/auth/code-a/live',
+      'https://box.example/auth/code-a/lives',
+      'https://box.example/auth/code-a/live-config',
     ];
     for (const url of cacheable) {
       assert(isConfigEdgeCacheableRequest(new Request(url)), url + ' must be edge-cacheable');
     }
     const nonCacheable = [
       new Request('https://box.example/', { method: 'POST' }),
-      new Request('https://box.example/live'),
+      new Request('https://box.example/live/abc'),
       new Request('https://box.example/admin'),
-      new Request('https://box.example/auth/code-a/live'),
+      new Request('https://box.example/auth/code-a/live/abc'),
       new Request('https://box.example/auth/code-a/other.json'),
     ];
     for (const request of nonCacheable) {
@@ -395,7 +401,7 @@ async function flush(context) {
       'non-200 config responses must never be stored in edge cache');
 
     const nonCacheable = await serveConfigWithEdgeCache(
-      new Request('https://box.example/live'),
+      new Request('https://box.example/live/abc'),
       context,
       async () => {
         calls++;
@@ -405,6 +411,184 @@ async function flush(context) {
     );
     assert(nonCacheable.status === 200 && calls === 5 && cache.entries.size === 0,
       'non-config routes must bypass edge cache');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
+    const readyBody = '央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u8\n';
+    const compute = async () => {
+      calls++;
+      return new Response(readyBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Live-Source-State': 'ready',
+          'X-Live-Source-Filtered': '1',
+        },
+      });
+    };
+
+    const first = await serveConfigWithEdgeCache(
+      new Request('https://box.example/live?client=1'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(first.status === 200 && await first.text() === readyBody,
+      'first live aggregate request must return the origin body');
+    await flush(context);
+    assert(calls === 1 && cache.entries.size === 1,
+      'ready live aggregate responses must be written to edge cache');
+
+    const hit = await serveConfigWithEdgeCache(
+      new Request('https://box.example/live?client=2'),
+      context,
+      compute,
+      { cache, now: () => now + 59000 },
+    );
+    assert(hit.status === 200 && await hit.text() === readyBody && calls === 1,
+      'fresh live aggregate cache hits must not recompute within 60 seconds');
+    assert(hit.headers.get('x-live-source-state') === 'ready',
+      'cached live responses must preserve X-Live-Source-State');
+    assert(hit.headers.get('x-live-source-filtered') === '1',
+      'cached live responses must preserve X-Live-Source-Filtered');
+    assert(hit.headers.get('cache-control') === 'no-store',
+      'cached live responses must preserve the origin no-store client policy');
+
+    const stale = await serveConfigWithEdgeCache(
+      new Request('https://box.example/live'),
+      context,
+      compute,
+      { cache, now: () => now + 61000 },
+    );
+    assert(stale.status === 200 && await stale.text() === readyBody,
+      'stale live cache entries must still serve immediately');
+    await flush(context);
+    assert(calls === 2, 'live cache entries stale after 60 seconds must refresh in background');
+
+    const refreshed = await serveConfigWithEdgeCache(
+      new Request('https://box.example/live'),
+      context,
+      compute,
+      { cache, now: () => now + 62000 },
+    );
+    assert(refreshed.status === 200 && calls === 2,
+      'refreshed live cache entries must become fresh hits again');
+
+    await serveConfigWithEdgeCache(
+      new Request('https://box.example/auth/code-a/live'),
+      context,
+      compute,
+      { cache, now: () => now + 62000 },
+    );
+    await flush(context);
+    assert(calls === 3 && cache.entries.size === 2,
+      'different auth live paths must use isolated cache entries');
+  }
+
+  {
+    const cases = [
+      { name: 'rebuilding', state: 'rebuilding', body: '' },
+      { name: 'disabled', state: 'disabled', body: '' },
+      { name: 'unavailable', state: 'unavailable', body: '' },
+      { name: 'body without genre marker', state: 'ready', body: 'no live sources' },
+    ];
+    for (const item of cases) {
+      const cache = new MemoryEdgeCache();
+      const context = createContext();
+      let calls = 0;
+      const compute = async () => {
+        calls++;
+        return new Response(item.body, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Live-Source-State': item.state,
+          },
+        });
+      };
+      const first = await serveConfigWithEdgeCache(
+        new Request('https://box.example/live'),
+        context,
+        compute,
+        { cache },
+      );
+      await flush(context);
+      assert(first.status === 200 && calls === 1 && cache.entries.size === 0,
+        item.name + ' live responses must never be cached');
+      const second = await serveConfigWithEdgeCache(
+        new Request('https://box.example/live'),
+        context,
+        compute,
+        { cache },
+      );
+      await flush(context);
+      assert(second.status === 200 && calls === 2,
+        item.name + ' live responses must be recomputed on each request');
+    }
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
+    const readyBody = '央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u8\n';
+    const compute = async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(readyBody, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Live-Source-State': 'ready',
+          },
+        });
+      }
+      return new Response('', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Live-Source-State': 'rebuilding',
+        },
+      });
+    };
+
+    await serveConfigWithEdgeCache(
+      new Request('https://box.example/live'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    await flush(context);
+    const stale = await serveConfigWithEdgeCache(
+      new Request('https://box.example/live'),
+      context,
+      compute,
+      { cache, now: () => now + 61000 },
+    );
+    assert(await stale.text() === readyBody && stale.headers.get('x-live-source-state') === 'ready',
+      'stale live cache must keep serving the last valid body while refreshing');
+    await flush(context);
+    assert(calls === 2, 'stale live cache must trigger a background refresh');
+
+    const stillValid = await serveConfigWithEdgeCache(
+      new Request('https://box.example/live'),
+      context,
+      compute,
+      { cache, now: () => now + 62000 },
+    );
+    assert(await stillValid.text() === readyBody && stillValid.headers.get('x-live-source-state') === 'ready',
+      'rebuilding refreshes must not overwrite a valid live cache entry');
+    await flush(context);
+    assert(calls === 3, 'the preserved stale entry must still refresh on later requests');
   }
 
   {

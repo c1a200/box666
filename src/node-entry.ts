@@ -197,6 +197,26 @@ function createStorage(): Storage {
   return localStorage;
 }
 
+let liveRebuildInFlight: Promise<void> | null = null;
+
+function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'): Promise<void> {
+  if (!liveRebuildInFlight) {
+    liveRebuildInFlight = rebuildLiveOutput(storage, { reason })
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        console.warn(
+          '[live] Background rebuild failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+        throw error;
+      })
+      .finally(() => {
+        liveRebuildInFlight = null;
+      });
+  }
+  return liveRebuildInFlight;
+}
+
 // ─── 配置 ────────────────────────────────────────────────
 
 async function buildConfig(port: number): Promise<AppConfig> {
@@ -853,6 +873,7 @@ async function main() {
     storage,
     config,
     triggerRefresh: runWithGuard,
+    triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
     triggerQuality: runQualityWithGuard,
     enableChannelProbe: true,
     triggerChannelProbe: (trigger = "manual", evaluationMode = "incremental") =>

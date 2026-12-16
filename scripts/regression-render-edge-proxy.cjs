@@ -150,7 +150,7 @@ async function flush(context) {
       first.headers.get('access-control-allow-origin') === '*',
       'Render CORS header must be preserved',
     );
-    for (const name of ['cf-cache-status', 'cf-ray', 'rndr-id', 'age', 'vary']) {
+    for (const name of ['cf-cache-status', 'cf-ray', 'rndr-id', 'x-render-origin-server', 'age', 'vary']) {
       assert(first.headers.get(name) === null, 'Render upstream header ' + name + ' must be stripped');
     }
 
@@ -406,7 +406,7 @@ async function flush(context) {
         'Render config path must be cached: ' + pathname);
     }
 
-    for (const pathname of ['/auth/code-a/live', '/auth/code-a/other.json']) {
+    for (const pathname of ['/auth/code-a/live/abc', '/auth/code-a/other.json']) {
       const cache = new MemoryEdgeCache();
       const context = createContext();
       let calls = 0;
@@ -425,6 +425,78 @@ async function flush(context) {
       assert(response.status === 200 && calls === 1 && cache.entries.size === 0,
         'non-config Render auth path must bypass the config cache: ' + pathname);
     }
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let calls = 0;
+    const readyBody = '央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u8\n';
+    const fetchImpl = async () => {
+      calls++;
+      return new Response(readyBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Live-Source-State': 'ready',
+          'x-render-origin-server': 'Render',
+          'rndr-id': 'fake-live-id',
+        },
+      });
+    };
+
+    const first = await handleRenderEdgeRequest(
+      new Request('https://box.176111.xyz/live?client=1'),
+      context,
+      { cache, fetchImpl, now: () => 1000 },
+    );
+    assert(first.status === 200 && await first.text() === readyBody,
+      'Render live aggregate proxy must return the upstream body');
+    assert(first.headers.get('x-live-source-state') === 'ready'
+      && first.headers.get('x-render-origin-server') === null
+      && first.headers.get('rndr-id') === null,
+    'Render live aggregate responses must strip upstream-only headers');
+    await flush(context);
+    assert(calls === 1 && cache.entries.size === 1,
+      'ready Render live aggregate responses must be cached');
+
+    const hit = await handleRenderEdgeRequest(
+      new Request('https://box.176111.xyz/live?client=2'),
+      context,
+      { cache, fetchImpl, now: () => 40000 },
+    );
+    assert(hit.status === 200 && await hit.text() === readyBody && calls === 1,
+      'fresh Render live aggregate cache hits must not call upstream');
+    assert(hit.headers.get('x-live-source-state') === 'ready',
+      'cached Render live aggregate responses must preserve X-Live-Source-State');
+
+    const rebuildingCache = new MemoryEdgeCache();
+    const rebuildingContext = createContext();
+    let rebuildingCalls = 0;
+    const rebuildingFetch = async () => {
+      rebuildingCalls++;
+      return new Response('', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Live-Source-State': 'rebuilding',
+        },
+      });
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await handleRenderEdgeRequest(
+        new Request('https://box.176111.xyz/live'),
+        rebuildingContext,
+        { cache: rebuildingCache, fetchImpl: rebuildingFetch },
+      );
+      await flush(rebuildingContext);
+      assert(response.status === 200 && response.headers.get('x-live-source-state') === 'rebuilding',
+        'rebuilding Render live responses must pass through');
+    }
+    assert(rebuildingCalls === 2 && rebuildingCache.entries.size === 0,
+      'rebuilding Render live responses must never be cached');
   }
 
   console.log('regression: Render edge proxy checks passed');
