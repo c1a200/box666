@@ -17,7 +17,7 @@ buildSync({
   define: { __TEST_EXPOSE__: 'true' },
 });
 
-const { createApp } = require(path.join(outDir, 'routes.cjs'));
+const { createApp, MemoryCachedStorage } = require(path.join(outDir, 'routes.cjs'));
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/search-quota.ts')],
@@ -56,6 +56,32 @@ class TrackingBatchStorage extends MemoryStorage {
     this.readKeys.push(key);
     await new Promise((resolve) => setTimeout(resolve, 5));
     this.pending--;
+    return super.get(key);
+  }
+}
+
+class InstrumentedCachedStorage extends MemoryCachedStorage {
+  constructor(seed = {}) {
+    super(new TrackingBatchStorage(seed), 15000);
+    this.accessedKeys = [];
+    InstrumentedCachedStorage.last = this;
+  }
+  async get(key) {
+    this.accessedKeys.push(key);
+    return super.get(key);
+  }
+}
+
+class FaultyCachedStorage extends InstrumentedCachedStorage {
+  constructor(seed = {}) {
+    super(seed);
+    this.failuresRemaining = 0;
+  }
+  async get(key) {
+    if (key === 'merged_config' && this.failuresRemaining > 0) {
+      this.failuresRemaining--;
+      throw new Error('injected transient storage error');
+    }
     return super.get(key);
   }
 }
@@ -283,6 +309,89 @@ async function readSites(response) {
       'Render-like root config must finish in at most two KV batches; got ' + renderTracked.storage.batches);
     assert(renderTracked.storage.readKeys.includes('smart_base_url_enabled'),
       'Render-like root config should prefetch the smart base URL switch');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'first root config request should return 200');
+    const firstBody = await first.text();
+    const cached = InstrumentedCachedStorage.last;
+    cached.accessedKeys = [];
+    const second = await tracked.app.request('https://box.example/');
+    assert(second.status === 200 && await second.text() === firstBody,
+      'second root config request must return the same cached response');
+    const skippedKeys = ['merged_config', 'merged_config_full', 'search_quota', 'blacklist', 'search_quality_pool'];
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      'response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
+
+    const index = await tracked.app.request('https://box.example/index.json');
+    assert(index.status === 200 && await index.text() === firstBody,
+      '/index.json must share the same startup body as /');
+    assert(index.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
+      '/index.json must keep its download header on cached responses');
+
+    const full = await tracked.app.request('https://box.example/config-full.json');
+    assert(full.status === 200, 'full config request should return 200');
+    const fullBody = await full.text();
+    assert(fullBody !== firstBody, 'full config must not collide with the startup response cache');
+    cached.accessedKeys = [];
+    const fullSecond = await tracked.app.request('https://box.example/config-full.json');
+    assert(fullSecond.status === 200 && await fullSecond.text() === fullBody,
+      'second full config request must return the cached full response');
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      'full response cache hit must skip config state reads; accessed=' + cached.accessedKeys.join(','));
+
+    assert(first.headers.get('content-disposition') === null,
+      'root response must not inherit the attachment header from /index.json');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const root = await tracked.app.request('https://box.example/');
+    const authA = await tracked.app.request('https://box.example/auth/code-a/');
+    const authB = await tracked.app.request('https://box.example/auth/code-b/');
+    assert(root.status === 200 && authA.status === 200 && authB.status === 200,
+      'root and auth config paths should all return 200');
+    const rootBody = await root.text();
+    const authABody = await authA.text();
+    const authBBody = await authB.text();
+    assert(authABody !== rootBody && authBBody !== rootBody && authABody !== authBBody,
+      'response cache must isolate root, auth-a and auth-b configurations');
+
+    const invalidation = await tracked.app.request('https://box.example/admin/search-quota', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blockedKeys: ['source-good'] }),
+    });
+    assert(invalidation.status === 200, 'admin search quota update should return 200');
+    const cached = InstrumentedCachedStorage.last;
+    cached.accessedKeys = [];
+    const afterUpdate = await tracked.app.request('https://box.example/');
+    assert(afterUpdate.status === 200, 'root config after admin update should return 200');
+    const afterBody = await afterUpdate.json();
+    assert(!afterBody.sites.some((site) => site.key === 'source-good'),
+      'admin writes must invalidate cached config responses');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'cache invalidation must force a fresh config state load');
+  }
+
+  {
+    const faulty = makeApp({ storageClass: FaultyCachedStorage });
+    const cached = FaultyCachedStorage.last;
+    cached.failuresRemaining = 2;
+    const failed = await faulty.app.request('https://box.example/config-full.json');
+    assert(failed.status === 500, 'transient full config failure should return 500');
+    const recovered = await faulty.app.request('https://box.example/config-full.json');
+    assert(recovered.status === 200, '500 responses must not be cached');
+    const denied = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      distribution: { ...distribution, requireAuth: true },
+    });
+    const forbidden = await denied.app.request('https://box.example/auth/not-found/config-full.json');
+    assert(forbidden.status === 403, 'invalid auth code full config should return 403');
+    const forbiddenAgain = await denied.app.request('https://box.example/auth/not-found/config-full.json');
+    assert(forbiddenAgain.status === 403, '403 responses must not be cached as successful configs');
   }
 
   {

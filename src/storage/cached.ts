@@ -8,15 +8,49 @@ export interface MemoryCacheEntry {
 
 export type StorageCache = Map<string, MemoryCacheEntry>;
 
+interface ResponseCacheEntry {
+  body: string;
+  expiresAt: number;
+}
+
+const RESPONSE_CACHE_TTL_MS = 15000;
+const RESPONSE_CACHE_MAX_ENTRIES = 32;
+
+// CF 每次请求都会创建新的 MemoryCachedStorage，但同一 isolate 复用同一个
+// StorageCache。把最终配置响应挂在这个共享对象上，才能跨请求命中。
+const responseCaches = new WeakMap<StorageCache, Map<string, ResponseCacheEntry>>();
+
+function getResponseCache(cache: StorageCache): Map<string, ResponseCacheEntry> {
+  let responseCache = responseCaches.get(cache);
+  if (!responseCache) {
+    responseCache = new Map();
+    responseCaches.set(cache, responseCache);
+  }
+  return responseCache;
+}
+
+function pruneResponseCache(responseCache: Map<string, ResponseCacheEntry>, now: number): void {
+  for (const [key, entry] of responseCache) {
+    if (entry.expiresAt <= now) responseCache.delete(key);
+  }
+  while (responseCache.size > RESPONSE_CACHE_MAX_ENTRIES) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    responseCache.delete(oldestKey);
+  }
+}
+
 export class MemoryCachedStorage implements Storage {
   private delegate: Storage;
   private cache: StorageCache;
+  private responseCache: Map<string, ResponseCacheEntry>;
   private ttlMs: number;
 
   constructor(delegate: Storage, ttlMs = 15000, cache: StorageCache = new Map()) {
     this.delegate = delegate;
     this.ttlMs = ttlMs;
     this.cache = cache;
+    this.responseCache = getResponseCache(cache);
   }
 
   private pruneExpired(now: number): void {
@@ -74,11 +108,38 @@ export class MemoryCachedStorage implements Storage {
     if (forced) await forced.call(this.delegate, key, value);
     else await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
+    this.responseCache.clear();
   }
 
   async put(key: string, value: string): Promise<void> {
     await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
+    this.responseCache.clear();
+  }
+
+  getCachedResponse(key: string): string | null {
+    const entry = this.responseCache.get(key);
+    if (!entry) return null;
+    const now = Date.now();
+    if (entry.expiresAt <= now) {
+      this.responseCache.delete(key);
+      return null;
+    }
+    // LRU：命中后移到末尾，容量不足时优先淘汰最久未用的响应。
+    this.responseCache.delete(key);
+    this.responseCache.set(key, entry);
+    return entry.body;
+  }
+
+  putCachedResponse(key: string, body: string): void {
+    const now = Date.now();
+    const ttlMs = Math.max(0, Math.min(this.ttlMs, RESPONSE_CACHE_TTL_MS));
+    this.responseCache.delete(key);
+    if (ttlMs === 0) return;
+    this.responseCache.set(key, { body, expiresAt: now + ttlMs });
+    if (this.responseCache.size > RESPONSE_CACHE_MAX_ENTRIES) {
+      pruneResponseCache(this.responseCache, now);
+    }
   }
 
   getDiagnostics(): Record<string, unknown> | Promise<Record<string, unknown>> {
@@ -88,5 +149,6 @@ export class MemoryCachedStorage implements Storage {
   // Helper to clear cache (e.g. after sync completion)
   clear(): void {
     this.cache.clear();
+    this.responseCache.clear();
   }
 }

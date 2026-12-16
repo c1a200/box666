@@ -4,6 +4,7 @@ const { buildSync } = require('esbuild');
 const root = path.resolve(__dirname, '..');
 const outDir = path.join(root, '.tmp-regression-build');
 const outfile = path.join(outDir, 'quality.cjs');
+const jarHealthOutfile = path.join(outDir, 'jar-health.cjs');
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/quality.ts')],
@@ -12,6 +13,15 @@ buildSync({
   target: 'node18',
   format: 'cjs',
   outfile,
+});
+
+buildSync({
+  entryPoints: [path.join(root, 'src/core/jar-health.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: jarHealthOutfile,
 });
 
 const {
@@ -26,6 +36,7 @@ const {
   loadQualityPool,
   qualityScoreForEntry,
 } = require(outfile);
+const { probeJarHealth } = require(jarHealthOutfile);
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -243,6 +254,110 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
     }
   } finally {
     global.fetch = originalFetch;
+  }
+
+  {
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    const originalFetch = global.fetch;
+    const jarSites = Array.from({ length: 12 }, (_, index) => ({
+      key: 'jar-cache-' + index,
+      name: 'JAR ' + index,
+      type: 3,
+      api: 'csp_Jar' + index,
+      searchable: 1,
+      jar: 'https://jar-cache.example/' + index + '.jar',
+    }));
+    const emptyStore = {
+      async get() { return null; },
+      async put() {},
+    };
+    try {
+      let fetchCalls = 0;
+      global.fetch = async () => {
+        fetchCalls++;
+        return new Response(emptyZip, { status: 200 });
+      };
+      const freshProbedAt = new Date().toISOString();
+      const freshPrevious = new Map(jarSites.map((site, index) => [site.key, {
+        key: site.key,
+        jarProbeResult: index % 2 === 0 ? 'error' : 'timeout',
+        jarProbedAt: freshProbedAt,
+        jarSpeedMs: null,
+      }]));
+      const reused = await probeJarHealth(emptyStore, jarSites, freshPrevious);
+      assert(fetchCalls === 0,
+        'jar probes with recent error/timeout evidence must be reused without network fetches; got ' + fetchCalls);
+      assert(reused.size === jarSites.length,
+        'reused JAR probe map must keep every previously probed site');
+      for (const site of jarSites) {
+        const probe = reused.get(site.key);
+        assert(probe && (probe.result === 'error' || probe.result === 'timeout')
+          && probe.probedAt === freshProbedAt,
+          'reused JAR probe must preserve result and timestamp for ' + site.key);
+      }
+
+      fetchCalls = 0;
+      const staleProbedAt = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+      const stalePrevious = new Map(jarSites.slice(0, 3).map((site) => [site.key, {
+        key: site.key,
+        jarProbeResult: 'timeout',
+        jarProbedAt: staleProbedAt,
+        jarSpeedMs: null,
+      }]));
+      const refreshedJar = await probeJarHealth(emptyStore, jarSites.slice(0, 3), stalePrevious);
+      assert(fetchCalls === 3,
+        'JAR probes older than the reuse window must be re-probed; got ' + fetchCalls);
+      for (const site of jarSites.slice(0, 3)) {
+        const probe = refreshedJar.get(site.key);
+        assert(probe && probe.result === 'ok' && probe.probedAt && probe.probedAt > staleProbedAt,
+          're-probed JAR must record a new timestamp for ' + site.key);
+      }
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    const originalFetch = global.fetch;
+    let activeLookups = 0;
+    let maxLookups = 0;
+    global.fetch = async () => new Response(emptyZip, { status: 200 });
+    const slowProxyStore = {
+      async get(key) {
+        if (key === 'jar_ready_index') return null;
+        if (!key.startsWith('jar:')) return null;
+        activeLookups++;
+        maxLookups = Math.max(maxLookups, activeLookups);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        activeLookups--;
+        return 'https://origin.example/' + key.slice(4) + '.jar';
+      },
+      async put() {},
+    };
+    try {
+      const proxySites = Array.from({ length: 16 }, (_, index) => ({
+        key: 'proxy-probe-' + index,
+        name: 'Proxy ' + index,
+        type: 3,
+        api: 'csp_Proxy' + index,
+        searchable: 1,
+        jar: '{{BASE_URL}}/jar/proxy-lookup-' + index,
+      }));
+      const startedAt = Date.now();
+      const result = await probeJarHealth(slowProxyStore, proxySites);
+      const elapsedMs = Date.now() - startedAt;
+      assert(result.size === proxySites.length,
+        'all proxy-backed JAR probes should resolve; got ' + result.size);
+      assert(maxLookups >= 4,
+        'proxy JAR mapping lookups must run concurrently; max concurrent=' + maxLookups);
+      assert(elapsedMs < 220,
+        'proxy JAR mapping lookups must not run serially; elapsed=' + elapsedMs + 'ms');
+    } finally {
+      global.fetch = originalFetch;
+    }
   }
 
   console.log('regression: quality pool freshness checks passed');

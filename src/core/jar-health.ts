@@ -24,6 +24,7 @@ export interface JarProbeResult {
 const JAR_PROBE_TIMEOUT_MS = 8000;
 const JAR_PROBE_MAX_BYTES = 8 * 1024 * 1024;
 const JAR_PROBE_CONCURRENCY = 3;
+const JAR_RESOLVE_CONCURRENCY = 8;
 const JAR_PROBE_CACHE_MS = 6 * 60 * 60 * 1000;
 
 function remoteJarCandidate(raw: string | undefined): string | null {
@@ -156,13 +157,41 @@ function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult
   return { key: entry.key, siteKey: entry.key, result: entry.jarProbeResult, speedMs: entry.jarSpeedMs ?? null, httpStatus: entry.jarHttpStatus, bytes: entry.jarBytes, md5Verified: entry.jarMd5Verified, zipValid: entry.jarZipValid, cached: entry.jarCached, probedAt: entry.jarProbedAt };
 }
 
+function isReusableJarProbe(previous: JarProbeResult | null, now = Date.now()): boolean {
+  if (!previous || !previous.probedAt) return false;
+  if (previous.result !== 'ok' && previous.result !== 'error' && previous.result !== 'timeout') return false;
+  const probedAtMs = Date.parse(previous.probedAt);
+  return Number.isFinite(probedAtMs) && now - probedAtMs < JAR_PROBE_CACHE_MS;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(Math.max(1, concurrency), items.length) },
+    async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await mapper(items[index]);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
+
 export function isRemoteJarSite(site: TVBoxSite, globalSpider?: string): boolean {
   return hasRemoteJar(site, globalSpider);
 }
 
 /**
  * 批量预检远程 JAR。返回以站点 key 为索引的结果。
- * - 已 ready 或近期成功结果直接复用；
+ * - 已 ready 或近期任何预检结果（ok/error/timeout）直接复用；
  * - 失败/超时记录为软降级，不把站点直接删除；
  * - 每个 JAR 最多下载 8MB，并发 3。
  */
@@ -176,31 +205,47 @@ export async function probeJarHealth(
   let readyKeys = new Set<string>();
   try { readyKeys = await loadJarReadyKeys(storage); } catch {}
   const tasks: Array<{ site: TVBoxSite; url: string; key: string | null; raw: string; cached: boolean }> = [];
-  const resolvedSources = new Map<string, Promise<string | undefined>>();
+  const pending: Array<{ site: TVBoxSite; candidate: string; previous: JarProbeResult | null; key: string | null; cached: boolean }> = [];
+  const candidatesToResolve = new Set<string>();
+  const now = Date.now();
   for (const site of sites) {
     if (!hasRemoteJar(site, globalSpider)) continue;
     const candidate = siteJarString(site, globalSpider);
     if (!candidate) continue;
-    let resolved = resolvedSources.get(candidate);
-    if (!resolved) {
-      resolved = resolveProbeJarSource(storage, candidate);
-      resolvedSources.set(candidate, resolved);
-    }
-    const raw = await resolved;
-    if (!raw) continue;
-    const parsed = parseSpiderString(raw);
-    const key = getProxyJarKeyFromSpider(candidate) || parsed.md5 || null;
+    const candidateParsed = parseSpiderString(candidate);
+    const key = getProxyJarKeyFromSpider(candidate) || candidateParsed.md5 || null;
     const cached = !!key && readyKeys.has(key);
     const previous = previousJarProbe(previousEntries.get(site.key));
     if (previous && cached) {
       resultMap.set(site.key, { ...previous, cached: true });
       continue;
     }
-    if (previous && previous.probedAt && previous.result === 'ok' && Date.now() - Date.parse(previous.probedAt) < JAR_PROBE_CACHE_MS) {
+    if (previous && isReusableJarProbe(previous, now)) {
       resultMap.set(site.key, { ...previous, cached });
       continue;
     }
-    tasks.push({ site, url: parsed.url, key, raw, cached });
+    pending.push({ site, candidate, previous, key, cached });
+    candidatesToResolve.add(candidate);
+  }
+
+  // 先复用历史结果，再把剩余代理 JAR 的 KV 映射解析按有界并发批量执行，
+  // 避免上百个 {{BASE_URL}}/jar 条目串行等待 KV。
+  const resolvedByCandidate = new Map<string, string | undefined>();
+  await mapWithConcurrency([...candidatesToResolve], JAR_RESOLVE_CONCURRENCY, async (candidate) => {
+    resolvedByCandidate.set(candidate, await resolveProbeJarSource(storage, candidate));
+  });
+
+  for (const item of pending) {
+    const raw = resolvedByCandidate.get(item.candidate);
+    if (!raw) continue;
+    const parsed = parseSpiderString(raw);
+    const key = item.key || parsed.md5 || null;
+    const cached = !!key && readyKeys.has(key);
+    if (item.previous && cached) {
+      resultMap.set(item.site.key, { ...item.previous, cached: true });
+      continue;
+    }
+    tasks.push({ site: item.site, url: parsed.url, key, raw, cached });
   }
 
   let cursor = 0;
