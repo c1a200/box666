@@ -275,7 +275,7 @@ export async function probeJarHealth(
         message: probe.message,
         probedAt: new Date().toISOString(),
       };
-      // MD5 是权威声明；明确不匹配时提高降级程度，但仍保留给客户端作最后判断。
+      // MD5 是权威声明；完整 ZIP 与声明不一致时标记错误，由质量门禁剔除。
       if (result.result === 'ok' && md5Ok === false) result.result = 'error';
       resultMap.set(task.site.key, result);
     }

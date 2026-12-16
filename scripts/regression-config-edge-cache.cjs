@@ -135,6 +135,8 @@ async function flush(context) {
     assert(second.status === 200 && calls === 1, 'query variants must hit the same edge cache entry');
     assert(await second.text() === '{"sites":[{"key":"source-a"}]}', 'cached body must be preserved');
     assert(second.headers.get('etag') === '"etag-a"', 'cached ETag must be preserved');
+    assert(second.headers.get('content-length') === '30',
+      'cached 200 content length must be preserved');
     assert(second.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
       'cached download header must be preserved');
     assert(second.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',

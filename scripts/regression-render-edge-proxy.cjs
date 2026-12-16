@@ -179,6 +179,7 @@ async function flush(context) {
           'Cache-Control': 'public, max-age=30, stale-while-revalidate=60',
           'Access-Control-Allow-Origin': '*',
           ETag: 'W/"render-etag-' + callNumber + '"',
+          'Content-Length': String(Buffer.byteLength('{"seq":' + callNumber + '}', 'utf8')),
           'cf-cache-status': 'DYNAMIC',
           'cf-ray': 'fake-ray-LAX',
           'rndr-id': 'fake-render-id',
@@ -210,6 +211,8 @@ async function flush(context) {
     assert(first.status === 200, 'first Render config request must return 200');
     assert(await first.text() === '{"seq":1}', 'first Render config response body must be preserved');
     assert(first.headers.get('etag') === 'W/"render-etag-1"', 'Render ETag must be preserved');
+    assert(first.headers.get('content-length') === '9',
+      'Render config content length must be preserved');
     assert(
       first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
       'Render cache-control must be preserved',
@@ -270,6 +273,8 @@ async function flush(context) {
       'query variants must hit the same Render edge cache entry');
     assert(second.headers.get('etag') === 'W/"render-etag-1"',
       'cached Render config must keep its ETag');
+    assert(second.headers.get('content-length') === '9',
+      'cached Render config must keep its content length');
     assert(second.headers.get('cf-cache-status') === null,
       'cached Render config must not leak stale upstream CF headers');
     assert(calls === 1, 'fresh Render config cache hits must not fetch upstream');
@@ -285,6 +290,8 @@ async function flush(context) {
     assert(await notModified.text() === '', '304 Render config response must have an empty body');
     assert(notModified.headers.get('etag') === 'W/"render-etag-1"',
       '304 Render config response must preserve its ETag');
+    assert(notModified.headers.get('content-length') === null,
+      '304 Render config response must not carry the cached 200 content length');
     assert(calls === 1, 'conditional Render config cache hits must not fetch upstream');
 
     now += 30000;

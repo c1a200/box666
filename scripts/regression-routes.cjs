@@ -325,12 +325,19 @@ async function readSites(response) {
     const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
     const first = await tracked.app.request('https://box.example/');
     assert(first.status === 200, 'first root config request should return 200');
+    const firstContentLength = Number(first.headers.get('content-length'));
+    const firstBody = await first.text();
+    assert(Number.isInteger(firstContentLength)
+      && firstContentLength === Buffer.byteLength(firstBody, 'utf8'),
+    'root config 200 response must expose its exact UTF-8 byte length; got '
+      + first.headers.get('content-length'));
+    assert(firstContentLength > firstBody.length,
+      'root config content length must count UTF-8 bytes rather than JavaScript characters');
     assert(first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
       'root config must expose a short shared cache policy');
     const firstEtag = first.headers.get('etag');
     assert(typeof firstEtag === 'string' && /^"[0-9a-f]{32}"$/.test(firstEtag),
       'root config must expose a stable SHA-256 ETag; got ' + firstEtag);
-    const firstBody = await first.text();
     const cached = InstrumentedCachedStorage.last;
     cached.accessedKeys = [];
     const second = await tracked.app.request('https://box.example/');
@@ -348,6 +355,8 @@ async function readSites(response) {
     });
     assert(notModified.status === 304, 'conditional root config request must return 304');
     assert(await notModified.text() === '', '304 root config response must have an empty body');
+    assert(notModified.headers.get('content-length') === null,
+      '304 root config response must not carry a body content length');
     assert(notModified.headers.get('etag') === firstEtag,
       '304 root response must keep its ETag');
     assert(notModified.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
@@ -358,6 +367,8 @@ async function readSites(response) {
     const index = await tracked.app.request('https://box.example/index.json');
     assert(index.status === 200 && await index.text() === firstBody,
       '/index.json must share the same startup body as /');
+    assert(Number(index.headers.get('content-length')) === Buffer.byteLength(firstBody, 'utf8'),
+      '/index.json must expose the exact UTF-8 byte length of the startup body');
     assert(index.headers.get('etag') === firstEtag,
       '/index.json must use the same ETag as the root startup body');
     assert(index.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
@@ -371,6 +382,8 @@ async function readSites(response) {
       '/index.json must support weak ETag revalidation with 304');
     assert(await indexNotModified.text() === '',
       '304 /index.json response must have an empty body');
+    assert(indexNotModified.headers.get('content-length') === null,
+      '304 /index.json response must not carry a body content length');
     assert(indexNotModified.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
       '304 /index.json response must keep its download header');
 
@@ -384,6 +397,12 @@ async function readSites(response) {
     assert(full.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
       'full config must keep its download header');
     const fullBody = await full.text();
+    const fullContentLength = Number(full.headers.get('content-length'));
+    assert(Number.isInteger(fullContentLength)
+      && fullContentLength === Buffer.byteLength(fullBody, 'utf8')
+      && fullContentLength > fullBody.length,
+    '/config-full.json must expose its exact UTF-8 byte length; got '
+      + full.headers.get('content-length'));
     assert(fullBody !== firstBody, 'full config must not collide with the startup response cache');
     cached.accessedKeys = [];
     const fullSecond = await tracked.app.request('https://box.example/config-full.json');
@@ -397,6 +416,8 @@ async function readSites(response) {
     });
     assert(fullNotModified.status === 304, 'conditional full config request must return 304');
     assert(await fullNotModified.text() === '', '304 full config response must have an empty body');
+    assert(fullNotModified.headers.get('content-length') === null,
+      '304 full config response must not carry a body content length');
     assert(fullNotModified.headers.get('etag') === fullEtag,
       '304 full config response must keep its ETag');
     assert(fullNotModified.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
@@ -650,19 +671,119 @@ async function readSites(response) {
     cached.accessedKeys = [];
     const afterForcedDependency = await tracked.app.request('https://box.example/');
     assert(afterForcedDependency.status === 200, 'root config after dependency putForced() should return 200');
-    const afterForcedDependencyBody = await afterForcedDependency.json();
+    const afterForcedDependencyText = await afterForcedDependency.text();
+    const afterForcedDependencyBody = JSON.parse(afterForcedDependencyText);
+    const afterForcedDependencyEtag = afterForcedDependency.headers.get('etag');
     assert(afterForcedDependencyBody.sites.some((site) => site.key === 'source-good'),
       'dependency putForced() must invalidate cached config and restore blocked source');
     assert(cached.accessedKeys.includes('merged_config'),
       'dependency putForced() must force a fresh config state load');
 
-    // 配置依赖前缀（live_txt:）同样必须失效缓存。
+    // 派生直播正文前缀（live_txt:）只触发 stale-while-revalidate，
+    // 下一次请求立即返回旧正文，同时后台刷新。
     await cached.put('live_txt:response-cache-key', '央视,#genre#\nCCTV-1,http://live.example/1');
-    cached.accessedKeys = [];
+    const refreshCountBeforeLiveText = cached.refreshPromises.length;
     const afterLiveText = await tracked.app.request('https://box.example/');
     assert(afterLiveText.status === 200, 'root config after live_txt write should return 200');
-    assert(cached.accessedKeys.includes('merged_config'),
-      'live_txt: dependency prefix must invalidate cached config');
+    assert(await afterLiveText.text() === afterForcedDependencyText
+      && afterLiveText.headers.get('etag') === afterForcedDependencyEtag,
+    'live_txt write must still serve the previous body and ETag immediately');
+    assert(cached.refreshPromises.length === refreshCountBeforeLiveText + 1,
+      'live_txt write must schedule a background refresh');
+    assert(await cached.lastRefreshPromise === true,
+      'live_txt background refresh must succeed');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/config-full.json');
+    assert(first.status === 200, 'runtime-write cache setup should return 200');
+    const firstBody = await first.text();
+    const firstEtag = first.headers.get('etag');
+
+    const runtimeWrites = [
+      ['channel_quality_snapshot', '{}'],
+      ['channel_speed_map', '{}'],
+      ['channel_merged_tree', '[]'],
+      ['channel_runtime_tree', '[]'],
+      ['channel_candidate_urls', '[]'],
+      ['live_output_fingerprint', 'fingerprint'],
+      ['live_merged_txt', ''],
+      ['live_runtime_txt', ''],
+      ['live_merged_txt_version', ''],
+      ['live_runtime_txt_version', ''],
+      ['live_runtime_empty_at', ''],
+      ['live_proxy_manifest', JSON.stringify({ version: 5, signature: '[]', entries: [] })],
+      ['search_quality_pool', JSON.stringify(qualityPool)],
+      ['search_quality_candidates', JSON.stringify({ updatedAt: new Date().toISOString(), sites: [] })],
+    ];
+    for (const [key, value] of runtimeWrites) await cached.put(key, value);
+    await cached.putForced('live_txt:runtime-cache-key', '央视,#genre#\nCCTV-1,http://live.example/1');
+    assert(cached.refreshPromises.length === 0,
+      'runtime writes must not synchronously clear or refresh cached responses');
+
+    const stale = await tracked.app.request('https://box.example/config-full.json');
+    assert(stale.status === 200, 'runtime writes must keep the config endpoint available');
+    assert(await stale.text() === firstBody && stale.headers.get('etag') === firstEtag,
+      'runtime writes must immediately serve the previous full config body and ETag');
+    assert(cached.refreshPromises.length === 1,
+      'repeated runtime writes must produce one background refresh, not synchronous rebuilds');
+    assert(await cached.lastRefreshPromise === true,
+      'full config background refresh after runtime writes must succeed');
+
+    const refreshed = await tracked.app.request('https://box.example/config-full.json');
+    assert(refreshed.status === 200, 'refreshed full config should return 200');
+    assert(cached.refreshPromises.length === 1,
+      'the fresh full config response must not trigger another refresh');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    cached.putCachedResponse('race-key', 'old-body', '"old-etag"');
+    await cached.put('channel_speed_map', '{}');
+
+    let releaseLoader;
+    let markLoaderStarted;
+    const loaderStarted = new Promise((resolve) => { markLoaderStarted = resolve; });
+    const loaderGate = new Promise((resolve) => { releaseLoader = resolve; });
+    const racingRefresh = cached.revalidateCachedResponse('race-key', async () => {
+      markLoaderStarted();
+      await loaderGate;
+      return { body: 'raced-body', etag: '"raced-etag"' };
+    });
+    await loaderStarted;
+
+    await cached.put('channel_quality_snapshot', '{}');
+    releaseLoader();
+    assert(await racingRefresh === false,
+      'a soft invalidation during refresh must discard the outdated background result');
+    const retained = cached.getCachedResponse('race-key');
+    assert(retained && retained.body === 'old-body' && retained.etag === '"old-etag"' && retained.stale,
+      'a discarded refresh must leave the old response available as stale');
+
+    const retry = cached.revalidateCachedResponse('race-key', async () => ({
+      body: 'fresh-body',
+      etag: '"fresh-etag"',
+    }));
+    assert(await retry === true, 'a refresh started after the latest runtime write must succeed');
+    const fresh = cached.getCachedResponse('race-key');
+    assert(fresh && fresh.body === 'fresh-body' && fresh.etag === '"fresh-etag"' && !fresh.stale,
+      'the latest background result must be installed as fresh only when no write raced it');
+
+    for (const key of ['merged_config', 'merged_config_full', 'blacklist', 'search_quota', 'live_distribution']) {
+      cached.putCachedResponse('hard-invalidated', 'old', '"old"');
+      await cached.put(key, key === 'merged_config' || key === 'merged_config_full'
+        ? JSON.stringify(mergedConfig)
+        : '{}');
+      assert(cached.getCachedResponse('hard-invalidated') === null,
+        `management key ${key} must retain immediate hard invalidation`);
+    }
+    cached.putCachedResponse('hard-invalidated', 'old', '"old"');
+    await cached.putForced('search_quota', '{}');
+    assert(cached.getCachedResponse('hard-invalidated') === null,
+      'putForced must keep immediate hard invalidation for management keys');
   }
 
   {

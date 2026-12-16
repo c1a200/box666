@@ -1322,7 +1322,7 @@ export function createApp(deps: AppDeps): Hono {
     // Content-Encoding，却保留压缩字节，导致 TVBox/影视仓 JSON 解析失败。
     // 始终保持原始 JSON，由平台按 Accept-Encoding 正常协商压缩。
     const etag = cachedEtag ?? await configEtag(body);
-    const responseHeaders = {
+    const responseHeaders: Record<string, string> = {
       ...headers,
       ETag: etag,
       Vary: 'Accept-Encoding',
@@ -1330,6 +1330,7 @@ export function createApp(deps: AppDeps): Hono {
     if (ifNoneMatchMatches(ifNoneMatch, etag)) {
       return new Response(null, { status: 304, headers: responseHeaders });
     }
+    responseHeaders['Content-Length'] = String(new TextEncoder().encode(body).byteLength);
     return new Response(body, {
       status: 200,
       headers: responseHeaders,

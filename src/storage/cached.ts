@@ -40,7 +40,7 @@ export const RESPONSE_CACHE_TTL_MS = 30000;
 export const RESPONSE_CACHE_STALE_MS = 30 * 60 * 1000;
 const RESPONSE_CACHE_MAX_ENTRIES = 32;
 
-// 最终配置响应会读取这些键来生成或裁剪下发内容，写入后必须失效。
+// 管理配置等直接输入写入后必须立即失效，避免管理操作继续返回旧正文。
 const CONFIG_RESPONSE_DEPENDENCY_KEYS = new Set([
   'merged_config',
   'merged_config_full',
@@ -49,32 +49,37 @@ const CONFIG_RESPONSE_DEPENDENCY_KEYS = new Set([
   'client_auth_distribution',
   'credential_distribution',
   'search_quota',
-  'search_quality_pool',
-  'search_quality_candidates',
   'live_distribution',
   'live_attach_auth',
+  'live_disabled',
+  'live_merge_mode',
+  'ignore_aggregated_lives',
+  'name_transform',
+  'group_order',
+  'dedup_config',
+  'edge_proxies',
+  'smart_base_url_enabled',
+]);
+
+// 后台任务高频更新的派生运行态只把旧响应标记为 stale。请求立即拿到旧正文，
+// 同时由后台 singleflight 合并刷新，避免测速/聚合写入触发同步重建。
+const CONFIG_RESPONSE_SOFT_DEPENDENCY_KEYS = new Set([
+  'search_quality_pool',
+  'search_quality_candidates',
   'live_proxy_manifest',
-  'live_merged_data',
   'live_merged_txt',
   'live_runtime_txt',
   'live_runtime_empty_at',
   'live_merged_txt_version',
   'live_runtime_txt_version',
   'live_output_fingerprint',
-  'live_disabled',
-  'live_merge_mode',
-  'ignore_aggregated_lives',
   'channel_merged_tree',
   'channel_runtime_tree',
   'channel_candidate_urls',
   'channel_speed_map',
   'channel_quality_snapshot',
-  'name_transform',
-  'group_order',
-  'dedup_config',
-  'edge_proxies',
 ]);
-const CONFIG_RESPONSE_DEPENDENCY_PREFIXES = ['live_txt:'];
+const CONFIG_RESPONSE_SOFT_DEPENDENCY_PREFIXES = ['live_txt:'];
 
 // 后台状态、日志、测速工作区和 JAR 缓存不参与当前最终配置正文；
 // 这些高频写入不能反复清空已经生成的配置响应。
@@ -89,6 +94,7 @@ const CONFIG_RESPONSE_INDEPENDENT_KEYS = new Set([
   'live_scraped',
   'source_health',
   'source_url_blacklist',
+  'live_merged_data',
   'speed_test_enabled',
   'cron_interval',
   'cron_time',
@@ -124,13 +130,16 @@ const CONFIG_RESPONSE_INDEPENDENT_PREFIXES = [
   'aggregation_status:',
 ];
 
-function configResponseAffectedByWrite(key: string): boolean {
-  if (CONFIG_RESPONSE_DEPENDENCY_KEYS.has(key)) return true;
-  if (CONFIG_RESPONSE_DEPENDENCY_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
-  if (CONFIG_RESPONSE_INDEPENDENT_KEYS.has(key)) return false;
-  if (CONFIG_RESPONSE_INDEPENDENT_PREFIXES.some((prefix) => key.startsWith(prefix))) return false;
+type ConfigResponseCacheImpact = 'none' | 'soft' | 'hard';
+
+function configResponseImpactOfWrite(key: string): ConfigResponseCacheImpact {
+  if (CONFIG_RESPONSE_DEPENDENCY_KEYS.has(key)) return 'hard';
+  if (CONFIG_RESPONSE_SOFT_DEPENDENCY_KEYS.has(key)) return 'soft';
+  if (CONFIG_RESPONSE_SOFT_DEPENDENCY_PREFIXES.some((prefix) => key.startsWith(prefix))) return 'soft';
+  if (CONFIG_RESPONSE_INDEPENDENT_KEYS.has(key)) return 'none';
+  if (CONFIG_RESPONSE_INDEPENDENT_PREFIXES.some((prefix) => key.startsWith(prefix))) return 'none';
   // 未知键保守失效，避免新配置输入接入后仍返回旧正文。
-  return true;
+  return 'hard';
 }
 
 interface ResponseRefreshState {
@@ -142,6 +151,7 @@ interface ResponseCacheState {
   entries: Map<string, ResponseCacheEntry>;
   refreshes: Map<string, ResponseRefreshState>;
   generation: number;
+  revision: number;
 }
 
 // CF 每次请求都会创建新的 MemoryCachedStorage，但同一 isolate 复用同一个
@@ -156,6 +166,7 @@ function getResponseCacheState(cache: StorageCache): ResponseCacheState {
       entries: new Map(),
       refreshes: new Map(),
       generation: 0,
+      revision: 0,
     };
     responseCacheStates.set(cache, state);
   }
@@ -254,13 +265,13 @@ export class MemoryCachedStorage implements Storage {
     if (forced) await forced.call(this.delegate, key, value);
     else await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
-    if (configResponseAffectedByWrite(key)) this.invalidateResponseCache();
+    this.applyConfigResponseWriteImpact(key);
   }
 
   async put(key: string, value: string): Promise<void> {
     await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
-    if (configResponseAffectedByWrite(key)) this.invalidateResponseCache();
+    this.applyConfigResponseWriteImpact(key);
   }
 
   getCachedResponse(key: string): CachedConfigResponse | null {
@@ -310,11 +321,16 @@ export class MemoryCachedStorage implements Storage {
     }
 
     const generation = state.generation;
+    const revision = state.revision;
     let promise!: Promise<boolean>;
     promise = Promise.resolve()
       .then(loader)
       .then((payload) => {
-        if (!payload || state.generation !== generation) return false;
+        if (
+          !payload
+          || state.generation !== generation
+          || state.revision !== revision
+        ) return false;
         this.putCachedResponse(key, payload.body, payload.etag);
         return true;
       })
@@ -332,6 +348,21 @@ export class MemoryCachedStorage implements Storage {
       });
     state.refreshes.set(key, { generation, promise });
     return promise;
+  }
+
+  private applyConfigResponseWriteImpact(key: string): void {
+    const impact = configResponseImpactOfWrite(key);
+    if (impact === 'hard') this.invalidateResponseCache();
+    else if (impact === 'soft') this.markResponseCacheStale();
+  }
+
+  private markResponseCacheStale(): void {
+    const state = this.responseState;
+    state.revision++;
+    const now = this.responseNow();
+    for (const entry of state.entries.values()) {
+      entry.expiresAt = Math.min(entry.expiresAt, now);
+    }
   }
 
   private invalidateResponseCache(): void {
