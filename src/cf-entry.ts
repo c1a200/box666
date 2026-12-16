@@ -36,6 +36,23 @@ interface CfEnv {
   QUALITY_TIMEZONE?: string;
 }
 
+let liveRebuildInFlight: Promise<void> | null = null;
+
+function triggerLiveRebuildDeduped(storage: KVStorage, reason = 'request-recovery'): Promise<void> {
+  if (!liveRebuildInFlight) {
+    liveRebuildInFlight = rebuildLiveOutput(storage, { reason })
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        console.warn('[live] Background rebuild failed:', error instanceof Error ? error.message : String(error));
+        throw error;
+      })
+      .finally(() => {
+        liveRebuildInFlight = null;
+      });
+  }
+  return liveRebuildInFlight;
+}
+
 function buildConfig(env: CfEnv): AppConfig {
   return {
     adminToken: env.ADMIN_TOKEN,
@@ -318,6 +335,7 @@ export default {
         deferRebuild: options?.deferRebuild === true,
         rebuildOnly: options?.rebuildOnly === true,
       }),
+      triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
       triggerQuality: (mode) => runQualityChunkWithStatus(storage, mode, config.qualityTimezone),
       isSyncing: () => liveAggregationStatus.get(aggregationStatusKey(storage))?.running === true,
       aggregationStatus: () => readAggregationStatus(storage),
@@ -414,8 +432,13 @@ export default {
             batchSize: 8,
             timeoutMs: 6000,
             concurrency: 3,
+            deferRebuild: true,
           });
           console.log("[scheduled] Live prepare chunk done: " + prepareResult.state.cursor + "/" + prepareResult.state.total);
+          if (prepareResult.state.complete) {
+            const rebuilt = await runLivePrepareChunk(storage, { rebuildOnly: true });
+            console.log("[scheduled] Live output rebuilt: " + rebuilt.runtimeGroups.length + " groups");
+          }
           // prepare 与本轮小批探测叠加，不再直接 return，避免长期只有下载没有迭代验证。
           await probeLiveUrlsBounded(storage, {
             maxUrls: 16,
