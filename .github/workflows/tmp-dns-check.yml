@@ -1,0 +1,51 @@
+name: Temporary DNS Access Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "check or delete"
+        required: true
+        default: "check"
+
+jobs:
+  dns:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect box.176111.xyz DNS record
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          ZONE_JSON=$(curl -sS "https://api.cloudflare.com/client/v4/zones?name=176111.xyz" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          ZONE_OK=$(echo "$ZONE_JSON" | jq -r '.success')
+          ZONE_ID=$(echo "$ZONE_JSON" | jq -r '.result[0].id // empty')
+          echo "zone_lookup_success=$ZONE_OK zone_found=${ZONE_ID:+yes}"
+          if [ "$ZONE_OK" != "true" ] || [ -z "$ZONE_ID" ]; then
+            echo "$ZONE_JSON" | jq -c '{success, errors}'
+            exit 1
+          fi
+          RESP=$(curl -sS "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records?type=CNAME&name=box.176111.xyz" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          OK=$(echo "$RESP" | jq -r '.success')
+          echo "$RESP" | jq -c '{success, errors, count: ((.result // []) | length), records: [(.result // [])[] | {id, name, type, content, proxied}]}'
+          if [ "$OK" != "true" ]; then
+            exit 1
+          fi
+          if [ "$ACTION" = "delete" ]; then
+            COUNT=$(echo "$RESP" | jq -r '.result | length')
+            if [ "$COUNT" -ne 1 ]; then
+              echo "expected exactly 1 CNAME record, got $COUNT"
+              exit 1
+            fi
+            CONTENT=$(echo "$RESP" | jq -r '.result[0].content')
+            TYPE=$(echo "$RESP" | jq -r '.result[0].type')
+            if [ "$TYPE" != "CNAME" ] || [ "$CONTENT" != "box666.onrender.com" ]; then
+              echo "refusing to delete unexpected record type=$TYPE content=$CONTENT"
+              exit 1
+            fi
+            REC_ID=$(echo "$RESP" | jq -r '.result[0].id')
+            DEL=$(curl -sS -X DELETE "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records/$REC_ID" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+            echo "$DEL" | jq -c '{success, errors}'
+            [ "$(echo "$DEL" | jq -r '.success')" = "true" ] || exit 1
+          fi
