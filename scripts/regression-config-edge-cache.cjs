@@ -64,10 +64,12 @@ async function flush(context) {
     const cacheable = [
       'https://box.example/',
       'https://box.example/index.json',
+      'https://box.example/config.js',
       'https://box.example/config-full.json',
       'https://box.example/auth/code-a',
       'https://box.example/auth/code-a/',
       'https://box.example/auth/code-a/index.json',
+      'https://box.example/auth/code-a/config.js',
       'https://box.example/auth/code-a/config-full.json',
     ];
     for (const url of cacheable) {

@@ -1480,8 +1480,12 @@ export function createApp(deps: AppDeps): Hono {
   }
   const handleRootConfig = (c: any) => respondStartupConfig(c);
   app.get('/', handleRootConfig);
+  // Cloudflare 默认不按 MIME 缓存 JSON，但会按 .js 扩展名缓存。
+  // 正文仍是标准 TVBox JSON，为 Render 等回源部署提供可命中 CDN 的等价入口。
+  app.get('/config.js', handleRootConfig);
   app.get('/auth/:code', handleRootConfig);
   app.get('/auth/:code/', handleRootConfig);
+  app.get('/auth/:code/config.js', handleRootConfig);
 
   // ─── 纯直播配置 ────────────────────────────────────────
   const handleLive = async (c: any) => {
