@@ -19,6 +19,7 @@
     "check:quality": "node scripts/regression-quality-pool.cjs",
     "check:routes": "node scripts/regression-routes.cjs",
     "check:edge-cache": "node scripts/regression-config-edge-cache.cjs",
+    "check:render-proxy": "node scripts/regression-render-edge-proxy.cjs",
     "check:live": "node scripts/regression-live-manifest.cjs",
     "check:dirty": "node scripts/regression-dirty-marker.cjs",
     "check:channel-quality": "node scripts/regression-channel-quality.cjs"

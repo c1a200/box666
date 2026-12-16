@@ -11,6 +11,7 @@ import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
 import { serveConfigWithEdgeCache } from './core/config-edge-cache';
+import { handleRenderEdgeRequest, isRenderEdgeRequest } from './core/render-edge-proxy';
 import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
 import { currentAggregationPhase } from './core/logger';
 import {
@@ -314,6 +315,10 @@ async function runQualityChunkWithStatus(storage: Storage, requestedMode?: Searc
 }
 export default {
   async fetch(request: Request, env: CfEnv, ctx: ExecutionContext): Promise<Response> {
+    if (isRenderEdgeRequest(request)) {
+      return handleRenderEdgeRequest(request, ctx);
+    }
+
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 

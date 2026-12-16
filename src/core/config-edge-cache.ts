@@ -61,10 +61,11 @@ function backgroundRefreshRequest(request: Request): Request {
 
 function matchesIfNoneMatch(header: string | null, etag: string): boolean {
   if (!header || !etag) return false;
+  const normalizedEtag = etag.trim().replace(/^W\//, '');
   return header.split(',').some((raw) => {
     const token = raw.trim();
     if (token === '*') return true;
-    return (token.startsWith('W/') ? token.slice(2) : token) === etag;
+    return token.replace(/^W\//, '') === normalizedEtag;
   });
 }
 
