@@ -286,6 +286,55 @@ async function readSites(response) {
   }
 
   {
+    const tracked = makeApp({ storageClass: TrackingBatchStorage });
+    const response = await tracked.app.request('https://box.example/config-full.json');
+    assert(response.status === 200, 'tracked full config should return 200');
+    assert(tracked.storage.batches <= 2,
+      'full config cold path must finish in at most two KV batches; got ' + tracked.storage.batches);
+    assert(tracked.storage.maxPending >= 8,
+      'full config cold path must prefetch independent KV reads concurrently; maxPending=' + tracked.storage.maxPending);
+    assert(!tracked.storage.readKeys.includes('search_quality_candidates'),
+      'full config must not read the internal quality-candidate snapshot');
+
+    const unauthorized = makeApp({
+      storageClass: TrackingBatchStorage,
+      distribution: { ...distribution, requireAuth: true },
+    });
+    const denied = await unauthorized.app.request('https://box.example/config-full.json');
+    assert(denied.status === 401, 'full config must require auth before reading config bodies');
+    assert(unauthorized.storage.batches === 1,
+      'denied full config should only read client auth context; got ' + unauthorized.storage.batches + ' batches');
+    assert(!unauthorized.storage.readKeys.includes('merged_config')
+      && !unauthorized.storage.readKeys.includes('merged_config_full'),
+    'denied full config must not read merged config bodies');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: TrackingBatchStorage });
+    tracked.storage.data.set('last_update', '2026-12-15T01:02:03.000Z');
+    tracked.storage.data.set('last_update_error', 'temporary upstream failure');
+    tracked.storage.data.set('manual_sources', JSON.stringify([{ key: 'manual-a' }, { key: 'manual-b' }]));
+    tracked.storage.data.set('maccms_sources', JSON.stringify([{ key: 'mac-a' }]));
+    tracked.storage.data.set('live_sources', JSON.stringify([]));
+    tracked.storage.data.set('dirty_marker', '1');
+
+    const response = await tracked.app.request('https://box.example/status-data');
+    assert(response.status === 200, 'status-data should return 200');
+    assert(tracked.storage.batches === 1,
+      'status-data cold path must finish in one KV batch; got ' + tracked.storage.batches);
+    assert(tracked.storage.maxPending >= 7,
+      'status-data must read all independent status keys concurrently; maxPending=' + tracked.storage.maxPending);
+    const body = await response.json();
+    assert(body.lastUpdate === '2026-12-15T01:02:03.000Z', 'status-data must preserve lastUpdate');
+    assert(body.lastUpdateError === 'temporary upstream failure', 'status-data must preserve lastUpdateError');
+    assert(body.sourceCount === 2 && body.macCMSCount === 1 && body.liveSourceCount === 0,
+      'status-data must preserve source counts');
+    assert(body.sites === mergedConfig.sites.length && body.lives === mergedConfig.lives.length,
+      'status-data must preserve merged config counts');
+    assert(body.dirty === true, 'status-data must preserve dirty marker state');
+  }
+
+  {
     const bulkSites = Array.from({ length: 120 }, (_, index) => ({
       key: 'bulk-source-' + String(index).padStart(3, '0'),
       name: '批量源 ' + index,

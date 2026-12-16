@@ -295,7 +295,9 @@ export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
 
   const rawStorage = deps.storage;
-  const storage = new MemoryCachedStorage(rawStorage);
+  const storage = rawStorage instanceof MemoryCachedStorage
+    ? rawStorage
+    : new MemoryCachedStorage(rawStorage);
 
   const origTriggerRefresh = deps.triggerRefresh;
   deps.triggerRefresh = async () => {
@@ -328,18 +330,21 @@ export function createApp(deps: AppDeps): Hono {
     ]);
   }
 
-  async function prefetchRootConfigStorage(liveMode: LiveOutputMode): Promise<void> {
+  async function prefetchRootConfigStorage(
+    liveMode: LiveOutputMode,
+    includeQualityCandidates = true,
+  ): Promise<void> {
     const keys = [
       KV_MERGED_CONFIG,
       KV_MERGED_CONFIG_FULL,
       KV_SEARCH_QUOTA,
       KV_BLACKLIST,
       KV_SEARCH_QUALITY_POOL,
-      KV_SEARCH_QUALITY_CANDIDATES,
       KV_LIVE_DISTRIBUTION,
       KV_LIVE_ATTACH_AUTH,
       KV_LIVE_PROXY_MANIFEST,
     ];
+    if (includeQualityCandidates) keys.push(KV_SEARCH_QUALITY_CANDIDATES);
     if (liveMode === 'merged') {
       keys.push(
         KV_CHANNEL_MERGED_TREE,
@@ -1168,19 +1173,19 @@ export function createApp(deps: AppDeps): Hono {
   // 分发边界；applySourceDistribution 会排除不在质量池中的 searchable
   // 源，untestable 默认保留、只有鉴权/根策略显式设为 0 时才排除。
   async function filterExcludedQualitySites(cached: string): Promise<string> {
-    let quota: SearchQuotaConfig;
-    try {
-      quota = await loadSearchQuota(storage);
-    } catch {
-      return cached;
-    }
+    const [quotaResult, qualityPoolResult] = await Promise.allSettled([
+      loadSearchQuota(storage),
+      loadQualityPool(storage),
+    ]);
+    if (quotaResult.status !== 'fulfilled') return cached;
+    const quota: SearchQuotaConfig = quotaResult.value;
 
     const blocked = new Set<string>(
       (quota.blockedKeys || []).filter((key): key is string => typeof key === 'string')
     );
     const qualityExcluded = new Set<string>();
-    try {
-      const pool = await loadQualityPool(storage);
+    if (qualityPoolResult.status === 'fulfilled') {
+      const pool = qualityPoolResult.value;
       const health = getQualityPoolHealth(pool);
       // An expired snapshot is no longer authoritative. Do not apply its
       // exclusions before the complete provisional distribution has a chance
@@ -1188,9 +1193,8 @@ export function createApp(deps: AppDeps): Hono {
       if (health.state === 'fresh' || health.state === 'stale') {
         for (const key of excludedQualityKeys(pool)) qualityExcluded.add(key);
       }
-    } catch {
-      // 显式屏蔽仍然生效，质量池缺失不应导致屏蔽失效。
     }
+    // 显式屏蔽仍然生效，质量池缺失不应导致屏蔽失效。
 
     if (blocked.size === 0 && qualityExcluded.size === 0) return cached;
 
@@ -1419,6 +1423,7 @@ export function createApp(deps: AppDeps): Hono {
   const handleFullConfig = async (c: any) => {
     let stage = 'base-url';
     try {
+      await prefetchClientContextStorage();
       const baseUrl = await resolveBaseUrl(c);
       if (baseUrl instanceof Response) return baseUrl;
 
@@ -1429,6 +1434,9 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ error: resolved.failure.message, code: resolved.failure.code }, resolved.failure.status as any);
       }
       const ctx = resolved.context!;
+
+      stage = 'prefetch-full-config';
+      await prefetchRootConfigStorage(await loadLiveOutputMode(), false);
 
       stage = 'read-full-config';
       // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
@@ -1501,12 +1509,23 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/status-data', async (c) => {
-    const lastUpdateRaw = await storage.get(KV_LAST_UPDATE);
-    const storedUpdateError = await storage.get(KV_LAST_UPDATE_ERROR);
-    const sources = await storage.get(KV_MANUAL_SOURCES);
-    const macCMSSources = await storage.get(KV_MACCMS_SOURCES);
-    const liveSources = await storage.get(KV_LIVE_SOURCES);
-    const cached = await storage.get(KV_MERGED_CONFIG);
+    const [
+      lastUpdateRaw,
+      storedUpdateError,
+      sources,
+      macCMSSources,
+      liveSources,
+      cached,
+      dirty,
+    ] = await Promise.all([
+      storage.get(KV_LAST_UPDATE),
+      storage.get(KV_LAST_UPDATE_ERROR),
+      storage.get(KV_MANUAL_SOURCES),
+      storage.get(KV_MACCMS_SOURCES),
+      storage.get(KV_LIVE_SOURCES),
+      storage.get(KV_MERGED_CONFIG),
+      getDirtyMarker(storage),
+    ]);
 
     let siteCount = 0;
     let parseCount = 0;
@@ -1543,7 +1562,7 @@ export function createApp(deps: AppDeps): Hono {
       parses: parseCount,
       lives: liveCount,
       warnings,
-      dirty: await getDirtyMarker(storage),
+      dirty,
     });
   });
 
