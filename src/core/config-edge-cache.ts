@@ -4,7 +4,7 @@ const CONFIG_EDGE_CACHE_TTL_MS = 30000;
 const CONFIG_EDGE_STALE_TTL_MS = 30 * 60 * 1000;
 const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
 const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';
-const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json|config\.js)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json|config\.js))?\/?)$/;
+const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json))?\/?)$/;
 
 export interface EdgeResponseCache {
   match(request: Request): Promise<Response | undefined>;
