@@ -10,7 +10,8 @@ import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from '.
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, parseSpiderString } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString } from './core/jar-proxy';
+import { validateJarBytes } from './core/jar-validation';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
 import { loadLiveDistribution, saveLiveDistribution, toLiveDistributionPolicy } from './core/live-distribution-store';
@@ -97,6 +98,74 @@ export interface AppDeps {
 const ALIST_PROXY_MAX_BYTES = 2 * 1024 * 1024;
 const ALIST_PROXY_TIMEOUT_MS = 8000;
 const ALIST_PROXY_MAX_REDIRECTS = 5;
+const JAR_FAILURE_BACKOFF_MS = 60_000;
+const JAR_FAILURE_MAP_MAX_ENTRIES = 256;
+const jarFailureRetryAt = new Map<string, number>();
+
+function jarFailureScope(config: AppConfig): string {
+  return config.workerBaseUrl ? 'cf' : 'node';
+}
+
+function jarFailureRetrySeconds(scope: string, key: string, now = Date.now()): number {
+  const cacheKey = `${scope}:${key}`;
+  const retryAt = jarFailureRetryAt.get(cacheKey);
+  if (!retryAt) return 0;
+  const remainingMs = retryAt - now;
+  if (remainingMs > 0) return Math.max(1, Math.ceil(remainingMs / 1000));
+  jarFailureRetryAt.delete(cacheKey);
+  return 0;
+}
+
+function noteJarFailure(scope: string, key: string, now = Date.now()): number {
+  if (jarFailureRetryAt.size >= JAR_FAILURE_MAP_MAX_ENTRIES) {
+    for (const [cacheKey, retryAt] of jarFailureRetryAt) {
+      if (retryAt <= now) jarFailureRetryAt.delete(cacheKey);
+    }
+    while (jarFailureRetryAt.size >= JAR_FAILURE_MAP_MAX_ENTRIES) {
+      const oldest = jarFailureRetryAt.keys().next().value;
+      if (oldest === undefined) break;
+      jarFailureRetryAt.delete(oldest);
+    }
+  }
+  jarFailureRetryAt.set(`${scope}:${key}`, now + JAR_FAILURE_BACKOFF_MS);
+  return Math.ceil(JAR_FAILURE_BACKOFF_MS / 1000);
+}
+
+function clearJarFailure(scope: string, key: string): void {
+  jarFailureRetryAt.delete(`${scope}:${key}`);
+}
+
+function jarFailureResponse(c: any, retryAfterSeconds: number): Response {
+  return c.json(
+    { error: 'JAR temporarily unavailable' },
+    502,
+    {
+      'Cache-Control': 'no-store',
+      'Retry-After': String(retryAfterSeconds),
+    },
+  );
+}
+
+function finalizeDeliveredConfig(parsed: TVBoxConfig): TVBoxConfig {
+  if (Array.isArray(parsed.sites)) {
+    parsed.sites = parsed.sites.map((site) => {
+      if (
+        (site.type === 0 || site.type === 1)
+        && typeof site.api === 'string'
+        && /^https?:\/\/[^?#]+\?$/i.test(site.api)
+      ) {
+        return { ...site, api: site.api.slice(0, -1) };
+      }
+      return site;
+    });
+  }
+  const hasInheritedGlobalSpider = Array.isArray(parsed.sites)
+    && parsed.sites.some((site) => site.type === 3 && !site.jar?.trim());
+  if (!hasInheritedGlobalSpider) {
+    delete parsed.spider;
+  }
+  return parsed;
+}
 
 type PinnedScopes = SourcePinScopes;
 export type ConfigResponseKind = 'startup' | 'full';
@@ -846,14 +915,7 @@ export function createApp(deps: AppDeps): Hono {
       seenSiteKeys.add(site.key);
       return true;
     });
-    // TVBox 的 type=3 + csp_* 通常依赖全局 spider。当前项目无法安全地从整包
-    // JAR 中剥离未选类，因此 JAR 配额只精确控制 type=3 站点列表：
-    // 仍有 type=3 时保留原全局 spider 以兼容客户端；全部移除时才删除它，
-    // 避免客户端下载和初始化未使用的整包插件。
-    if (!parsed.sites.some((site) => site.type === 3)) {
-      delete parsed.spider;
-    }
-    return parsed;
+    return finalizeDeliveredConfig(parsed);
   }
 
   function applyClientPresentationToConfig(parsed: TVBoxConfig, context: ClientAuthContext): string {
@@ -1250,12 +1312,7 @@ export function createApp(deps: AppDeps): Hono {
     const maxParses = quota.maxParses ?? 0;
     parsed.parses = maxParses > 0 ? parses.slice(0, maxParses) : parses;
 
-    // 只有最终仍存在 type=3 源时才保留全局 spider；没有任何 JAR/扩展站点时，
-    // 必须移除，避免客户端下载与初始化未使用的整包插件。
-    if (!parsed.sites.some((site) => site.type === 3)) {
-      delete parsed.spider;
-    }
-    return parsed;
+    return finalizeDeliveredConfig(parsed);
   }
   // 完整配置保留非搜索扩展等功能性内容，但搜索源仍必须经过统一质量
   // 分发边界；applySourceDistribution 会排除不在质量池中的 searchable
@@ -2620,6 +2677,7 @@ export function createApp(deps: AppDeps): Hono {
   // ─── JAR 代理 ─────────────────────────────────────────
   if (config.workerBaseUrl) {
     // CF 版：用 CF Cache + KV 二进制缓存
+    const failureScope = jarFailureScope(config);
     const handleCfJar = async (c: any) => {
       const baseUrl = await resolveBaseUrl(c);
       if (baseUrl instanceof Response) return baseUrl;
@@ -2627,14 +2685,42 @@ export function createApp(deps: AppDeps): Hono {
       if (authResolved.response) return authResolved.response;
       const rawKey = c.req.param('key');
       const key = normalizeJarRequestKey(rawKey);
+      const expectedMd5 = isMd5Key(key) ? key : null;
 
       // 1. 查 CF Cache
       const cache = (caches as any).default as Cache;
       const cacheKey = new Request(c.req.url);
       const cached = await cache.match(cacheKey);
       if (cached) {
-        c.executionCtx.waitUntil(markJarReady(storage, key));
-        return cached;
+        if (cached.headers.get('X-TVBox-Jar-Validated') === '1') {
+          clearJarFailure(failureScope, key);
+          scheduleBackgroundTask(c, markJarReady(storage, key).catch(() => {}));
+          return cached;
+        }
+        const cachedBytes = new Uint8Array(await cached.arrayBuffer());
+        const validation = validateJarBytes(cachedBytes, isMd5Key(key) ? key : null);
+        if (validation.valid) {
+          clearJarFailure(failureScope, key);
+          const response = new Response(cachedBytes, {
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Cache-Control': `public, max-age=${isMd5Key(key) ? 86400 : 21600}`,
+              'Access-Control-Allow-Origin': '*',
+              'X-TVBox-Jar-Validated': '1',
+            },
+          });
+          scheduleBackgroundTask(
+            c,
+            Promise.all([
+              cache.put(cacheKey, response.clone()),
+              markJarReady(storage, key),
+            ]).then(() => undefined),
+          );
+          return response;
+        }
+        console.log(`[jar-proxy] Rejected legacy cached JAR ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+        await cache.delete(cacheKey).catch(() => false);
+        await removeJarReady(storage, key).catch(() => {});
       }
 
       const ttl = isMd5Key(key) ? 86400 : 21600; // MD5 key → 24h, URL hash → 6h
@@ -2642,24 +2728,44 @@ export function createApp(deps: AppDeps): Hono {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': `public, max-age=${ttl}`,
         'Access-Control-Allow-Origin': '*',
+        'X-TVBox-Jar-Validated': '1',
       };
 
       // 2. 优先读 KV 预缓存二进制。聚合阶段已预写入时，客户端无需等待慢上游。
       const binBase64 = await storage.get('jar_bin:' + key);
       if (binBase64) {
-        const binary = base64ToUint8Array(binBase64);
-        const response = new Response(binary, { headers: binaryHeaders });
-        c.executionCtx.waitUntil(Promise.all([
-          cache.put(cacheKey, response.clone()),
-          markJarReady(storage, key),
-        ]).then(() => undefined));
-        return response;
+        try {
+          const binary = base64ToUint8Array(binBase64);
+          const validation = validateJarBytes(binary, expectedMd5);
+          if (validation.valid) {
+            clearJarFailure(failureScope, key);
+            const response = new Response(binary, { headers: binaryHeaders });
+            scheduleBackgroundTask(
+              c,
+              Promise.all([
+                cache.put(cacheKey, response.clone()),
+                markJarReady(storage, key),
+              ]).then(() => undefined),
+            );
+            return response;
+          }
+          console.log(`[jar-proxy] Rejected cached JAR binary ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+          await removeJarReady(storage, key).catch(() => {});
+        } catch (error: unknown) {
+          console.log(`[jar-proxy] Invalid cached JAR binary ${key}: ${error instanceof Error ? error.message : error}`);
+          await removeJarReady(storage, key).catch(() => {});
+        }
+      }
+
+      const backoffSeconds = jarFailureRetrySeconds(failureScope, key);
+      if (backoffSeconds > 0) {
+        return jarFailureResponse(c, backoffSeconds);
       }
 
       // 3. 查 KV 原始 URL
       const originalUrl = await lookupJarUrl(key, storage);
       if (!originalUrl) {
-        return c.json({ error: 'Unknown JAR key' }, 404);
+        return c.json({ error: 'Unknown JAR key' }, 404, { 'Cache-Control': 'no-store' });
       }
 
       // 4. 回源必须带超时，避免上游卡住整个客户端启动。
@@ -2672,12 +2778,23 @@ export function createApp(deps: AppDeps): Hono {
         });
 
         if (resp.ok) {
-          const response = new Response(resp.body, { headers: binaryHeaders });
-          c.executionCtx.waitUntil(Promise.all([
-            cache.put(cacheKey, response.clone()),
-            markJarReady(storage, key),
-          ]).then(() => undefined));
-          return response;
+          const binary = new Uint8Array(await resp.arrayBuffer());
+          const validation = validateJarBytes(binary, expectedMd5);
+          if (validation.valid) {
+            clearJarFailure(failureScope, key);
+            const response = new Response(binary, { headers: binaryHeaders });
+            scheduleBackgroundTask(
+              c,
+              Promise.all([
+                cache.put(cacheKey, response.clone()),
+                markJarReady(storage, key),
+              ]).then(() => undefined),
+            );
+            return response;
+          }
+          console.log(`[jar-proxy] Rejected origin JAR ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+          await removeJarReady(storage, key).catch(() => {});
+          return jarFailureResponse(c, noteJarFailure(failureScope, key));
         }
 
         console.log(`[jar-proxy] Origin returned ${resp.status} for ${key}`);
@@ -2687,13 +2804,14 @@ export function createApp(deps: AppDeps): Hono {
         clearTimeout(timer);
       }
 
-      return c.json({ error: 'JAR unavailable from origin and no binary cache' }, 502);
+      return jarFailureResponse(c, noteJarFailure(failureScope, key));
     };
     app.get('/jar/:key', handleCfJar);
     app.get('/auth/:code/jar/:key', handleCfJar);
   } else if (config.localBaseUrl) {
-    // Node.js 版：文件缓存 + 流式透传。不要先 await arrayBuffer，否则 4MB JAR
-    // 会等到完整下载完才向 TVBox 发首包；缓存写入放到后台完成。
+    const failureScope = jarFailureScope(config);
+    // Node.js 版：文件缓存。回源必须先完整读取并校验 ZIP/MD5，
+    // 校验通过后原子写盘再返回，坏包不会污染缓存或下发给客户端。
     const fs = require('fs');
     const pathMod = require('path');
     const jarCacheDir = pathMod.resolve(process.env.DATA_DIR || pathMod.join(process.cwd(), 'data'), 'jars');
@@ -2702,18 +2820,58 @@ export function createApp(deps: AppDeps): Hono {
     // 过期缓存可先返回、后台刷新。Render 保活实例上可避免每轮 TTL 到期后
     // 用户再次等待完整 JAR 下载。
     const backgroundRefreshes = new Map<string, Promise<void>>();
-    function refreshJarInBackground(key: string, originalUrl: string, cachePath: string): void {
+    const JAR_UPSTREAM_TIMEOUT_MS = 7000;
+    function writeJarCacheAtomically(cachePath: string, bytes: Uint8Array): void {
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, Buffer.from(bytes));
+        fs.renameSync(tmpPath, cachePath);
+      } finally {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
+      }
+    }
+    function readValidatedCachedJar(
+      cachePath: string,
+      expectedMd5: string | null,
+    ): { state: 'missing' } | { state: 'invalid' } | { state: 'valid'; bytes: Uint8Array; mtimeMs: number } {
+      if (!fs.existsSync(cachePath)) return { state: 'missing' };
+      try {
+        const stat = fs.statSync(cachePath);
+        const bytes = new Uint8Array(fs.readFileSync(cachePath));
+        if (validateJarBytes(bytes, expectedMd5).valid) {
+          return { state: 'valid', bytes, mtimeMs: stat.mtimeMs };
+        }
+        fs.unlinkSync(cachePath);
+        return { state: 'invalid' };
+      } catch {
+        try {
+          if (fs.existsSync(cachePath)) fs.unlinkSync(cachePath);
+        } catch {}
+        return { state: 'invalid' };
+      }
+    }
+    function refreshJarInBackground(
+      key: string,
+      originalUrl: string,
+      cachePath: string,
+      expectedMd5: string | null,
+    ): void {
       if (backgroundRefreshes.has(key)) return;
       const task = (async () => {
         const resp = await fetch(originalUrl, {
           headers: { 'User-Agent': 'okhttp/3.12.0' },
+          signal: AbortSignal.timeout(JAR_UPSTREAM_TIMEOUT_MS),
         });
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const buffer = Buffer.from(await resp.arrayBuffer());
-        const tmpPath = cachePath + '.tmp';
-        fs.writeFileSync(tmpPath, buffer);
-        fs.renameSync(tmpPath, cachePath);
-        console.log('[jar-proxy] Refreshed ' + key + '.jar (' + (buffer.length / 1024).toFixed(1) + ' KB)');
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const validation = validateJarBytes(bytes, expectedMd5);
+        if (!validation.valid) {
+          throw new Error(`integrity check failed (zip=${validation.zipValid}, md5=${validation.md5Verified})`);
+        }
+        writeJarCacheAtomically(cachePath, bytes);
+        console.log('[jar-proxy] Refreshed ' + key + '.jar (' + (bytes.byteLength / 1024).toFixed(1) + ' KB)');
       })()
         .catch((error: unknown) => {
           console.log('[jar-proxy] Background refresh error for ' + key + ': ' + (error instanceof Error ? error.message : error));
@@ -2729,6 +2887,7 @@ export function createApp(deps: AppDeps): Hono {
       if (authResolved.response) return authResolved.response;
       const rawKey = c.req.param('key');
       const key = normalizeJarRequestKey(rawKey);
+      const expectedMd5 = isMd5Key(key) ? key : null;
 
       const cachePath = pathMod.join(jarCacheDir, `${key}.jar`);
       const ttl = isMd5Key(key) ? 86400_000 : 21600_000;
@@ -2736,70 +2895,74 @@ export function createApp(deps: AppDeps): Hono {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': `public, max-age=${ttl / 1000}`,
         'Access-Control-Allow-Origin': '*',
+        'X-TVBox-Jar-Validated': '1',
       };
 
       // 文件缓存命中无需先查远端映射。启动预热/上一次请求写入后，这里直接
       // 返回本地字节，并异步补齐就绪索引。
-      if (fs.existsSync(cachePath)) {
-        const stat = fs.statSync(cachePath);
-        const data = fs.readFileSync(cachePath);
+      const cachedFile = readValidatedCachedJar(cachePath, expectedMd5);
+      if (cachedFile.state === 'valid') {
+        clearJarFailure(failureScope, key);
         void markJarReady(storage, key).catch(() => {});
-        if (Date.now() - stat.mtimeMs >= ttl) {
+        if (Date.now() - cachedFile.mtimeMs >= ttl) {
           void lookupJarUrl(key, storage).then((originalUrl) => {
-            if (originalUrl) refreshJarInBackground(key, originalUrl, cachePath);
+            if (originalUrl) refreshJarInBackground(key, originalUrl, cachePath, expectedMd5);
           });
         }
-        return new Response(data, { headers: cacheHeaders });
+        return new Response(cachedFile.bytes, { headers: cacheHeaders });
+      }
+      if (cachedFile.state === 'invalid') {
+        console.log(`[jar-proxy] Removed invalid cached file for ${key}`);
+        void removeJarReady(storage, key).catch(() => {});
+      }
+
+      const backoffSeconds = jarFailureRetrySeconds(failureScope, key);
+      if (backoffSeconds > 0) {
+        return jarFailureResponse(c, backoffSeconds);
       }
 
       const originalUrl = await lookupJarUrl(key, storage);
       if (!originalUrl) {
-        return c.json({ error: 'Unknown JAR key' }, 404);
+        return c.json({ error: 'Unknown JAR key' }, 404, { 'Cache-Control': 'no-store' });
       }
 
       try {
         const resp = await fetch(originalUrl, {
           headers: { 'User-Agent': 'okhttp/3.12.0' },
+          signal: AbortSignal.timeout(JAR_UPSTREAM_TIMEOUT_MS),
         });
         if (!resp.ok) {
           console.log(`[jar-proxy] Origin returned ${resp.status} for ${key}`);
-        } else if (resp.body) {
-          // 用 tee 分出一条流给客户端、另一条流后台写缓存，避免重复请求上游。
-          const [clientBody, cacheBody] = resp.body.tee();
-          void (async () => {
+        } else {
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const validation = validateJarBytes(bytes, expectedMd5);
+          if (validation.valid) {
+            clearJarFailure(failureScope, key);
             try {
-              const reader = cacheBody.getReader();
-              const chunks: Uint8Array[] = [];
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) chunks.push(value);
-              }
-              const buffer = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)));
-              const tmpPath = pathMod.join(jarCacheDir, key + '.jar.tmp');
-              const targetPath = pathMod.join(jarCacheDir, key + '.jar');
-              fs.writeFileSync(tmpPath, buffer);
-              fs.renameSync(tmpPath, targetPath);
-              await markJarReady(storage, key);
-              console.log('[jar-proxy] Cached ' + key + '.jar (' + (buffer.length / 1024).toFixed(1) + ' KB)');
+              writeJarCacheAtomically(cachePath, bytes);
             } catch (error: unknown) {
-              console.log('[jar-proxy] Cache write error for ' + key + ': ' + (error instanceof Error ? error.message : error));
+              console.log(`[jar-proxy] Cache write error for ${key}: ${error instanceof Error ? error.message : error}`);
             }
-          })();
-          return new Response(clientBody, { headers: cacheHeaders });
+            void markJarReady(storage, key).catch(() => {});
+            console.log('[jar-proxy] Cached ' + key + '.jar (' + (bytes.byteLength / 1024).toFixed(1) + ' KB)');
+            return new Response(bytes, { headers: cacheHeaders });
+          }
+          console.log(`[jar-proxy] Rejected origin JAR ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+          void removeJarReady(storage, key).catch(() => {});
         }
       } catch (error: unknown) {
         console.log(`[jar-proxy] Origin fetch error for ${key}: ${error instanceof Error ? error.message : error}`);
       }
 
       // 上游暂时失败时，过期文件仍可作为可用兜底。
-      if (fs.existsSync(cachePath)) {
-        const data = fs.readFileSync(cachePath);
+      const fallbackFile = readValidatedCachedJar(cachePath, expectedMd5);
+      if (fallbackFile.state === 'valid') {
+        clearJarFailure(failureScope, key);
         void markJarReady(storage, key).catch(() => {});
-        return new Response(data, { headers: cacheHeaders });
+        return new Response(fallbackFile.bytes, { headers: cacheHeaders });
       }
 
-      return c.json({ error: 'JAR unavailable from origin' }, 502);
+      return jarFailureResponse(c, noteJarFailure(failureScope, key));
     };
     app.get('/jar/:key', handleNodeJar);
     app.get('/auth/:code/jar/:key', handleNodeJar);

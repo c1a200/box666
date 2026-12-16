@@ -75,8 +75,8 @@ class MemoryStorage {
   }, 'https://box.example', store);
 
   assert(
-    rewritten.spider === `https://box.example/jar/${secondKey}.jar;md5;${secondKey}`,
-    'rewriteJarUrls must emit .jar proxy paths and preserve spider md5 metadata',
+    rewritten.spider === secondUrl + ';md5;' + secondKey,
+    'rewriteJarUrls must not proxy a global spider when every type=3 site has its own JAR',
   );
   assert(
     rewritten.sites[1].jar === `https://box.example/jar/${secondKey}.jar;md5;${secondKey}`,
@@ -90,6 +90,16 @@ class MemoryStorage {
     'rewriteJarUrls must add new mappings to the durable JAR URL index');
   assert(await store.get('jar:' + secondKey) === secondUrl,
     'rewriteJarUrls must still write each direct local JAR mapping');
+
+  const inheritedStorage = new MemoryStorage();
+  const inherited = await rewriteJarUrls({
+    spider: secondUrl + ';md5;' + secondKey,
+    sites: [{ key: 'jar-inherited', name: 'Inherited', type: 3, api: 'csp_Inherited' }],
+  }, 'https://box.example', inheritedStorage);
+  assert(
+    inherited.spider === `https://box.example/jar/${secondKey}.jar;md5;${secondKey}`,
+    'rewriteJarUrls must proxy the global spider when a type=3 site inherits it',
+  );
 
   await store.put('jar:' + secondKey, '');
   store.data.delete('jar:' + secondKey);
@@ -135,10 +145,12 @@ class MemoryStorage {
     }),
   });
   const fetchedUrls = [];
+  const emptyZip = new Uint8Array(22);
+  emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
   const originalFetch = global.fetch;
   global.fetch = async (url) => {
     fetchedUrls.push(String(url));
-    return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    return new Response(emptyZip, { status: 200 });
   };
   try {
     await prefetchJarBinaries(prefetchStore, [
@@ -160,6 +172,30 @@ class MemoryStorage {
     'prefetchJarBinaries must persist the bounded pending JAR binaries');
   assert(await prefetchStore.get('jar_bin:pending-3') === null,
     'prefetchJarBinaries must not fetch unresolved entries beyond maxEntries');
+
+  const rejectedStore = new MemoryStorage();
+  global.fetch = async (url) => {
+    if (String(url).includes('not-a-zip')) {
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    }
+    return new Response(emptyZip, { status: 200 });
+  };
+  try {
+    await prefetchJarBinaries(rejectedStore, [
+      { key: 'bad-zip', url: 'https://origin.example/not-a-zip.jar' },
+      { key: 'ffffffffffffffffffffffffffffffff', url: 'https://origin.example/mismatch.jar' },
+    ], { concurrency: 1 });
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert(await rejectedStore.get('jar_bin:bad-zip') === null,
+    'prefetchJarBinaries must reject non-ZIP payloads');
+  assert(await rejectedStore.get('jar_bin:ffffffffffffffffffffffffffffffff') === null,
+    'prefetchJarBinaries must reject JARs whose MD5 key does not match the bytes');
+  const rejectedReady = JSON.parse(await rejectedStore.get('jar_ready_index') || '{"keys":[]}');
+  assert(!rejectedReady.keys.includes('bad-zip')
+    && !rejectedReady.keys.includes('ffffffffffffffffffffffffffffffff'),
+    'rejected JAR payloads must never enter the ready index');
 
   console.log('regression: JAR proxy recovery checks passed');
 })().catch((error) => {

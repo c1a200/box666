@@ -2,6 +2,7 @@
 
 import type { TVBoxConfig, TVBoxSite } from './types';
 import type { Storage } from '../storage/interface';
+import { validateJarBytes } from './jar-validation';
 
 const KV_JAR_PREFIX = 'jar:';
 export const KV_JAR_READY_INDEX = 'jar_ready_index';
@@ -96,6 +97,7 @@ function buildRewrittenSpider(
 export interface JarEntry {
   key: string;
   url?: string;
+  md5?: string | null;
 }
 
 interface JarUrlIndex {
@@ -171,8 +173,11 @@ export async function rewriteJarUrls(
 ): Promise<TVBoxConfig> {
   // Step 1: 收集所有唯一 JAR URL
   const uniqueJars = new Map<string, { md5: string | null }>(); // url → {md5}
+  const hasInheritedGlobalSpider = (config.sites || []).some(
+    (site) => site.type === 3 && !site.jar?.trim(),
+  );
 
-  if (config.spider) {
+  if (config.spider && hasInheritedGlobalSpider) {
     const parsed = parseSpiderString(config.spider);
     if (parsed.url.startsWith('http://') || parsed.url.startsWith('https://')) {
       if (!parsed.url.includes('jsdelivr.net') && !parsed.url.includes('gitmirror.com')) {
@@ -210,14 +215,18 @@ export async function rewriteJarUrls(
     console.log(`[jar-proxy] Mapped ${key} → ${url.substring(0, 60)}...`);
   }
 
-  const jarEntries = [...urlKeyMap.entries()].map(([url, key]) => ({ key, url }));
+  const jarEntries = [...urlKeyMap.entries()].map(([url, key]) => ({
+    key,
+    url,
+    md5: uniqueJars.get(url)?.md5 || null,
+  }));
   await updateJarUrlIndex(storage, jarEntries);
   console.log(`[jar-proxy] Wrote ${urlKeyMap.size} KV mappings`);
 
   // Step 3: 纯内存改写
   const result = { ...config };
 
-  if (result.spider) {
+  if (result.spider && hasInheritedGlobalSpider) {
     const rewritten = buildRewrittenSpider(result.spider, workerBaseUrl, urlKeyMap);
     if (rewritten) result.spider = rewritten;
   }
@@ -256,7 +265,9 @@ export function collectJarEntriesForSites(sites: TVBoxSite[], globalSpider?: str
   for (const site of sites || []) {
     if (site.type !== 3) continue;
     const key = getJarKeyForSite(site, globalSpider);
-    if (key && !entries.has(key)) entries.set(key, { key });
+    if (!key || entries.has(key)) continue;
+    const source = site.jar?.trim() ? site.jar : globalSpider;
+    entries.set(key, { key, md5: source ? parseSpiderString(source).md5 : null });
   }
   return [...entries.values()];
 }
@@ -323,6 +334,21 @@ export async function markJarReady(storage: Storage, key: string): Promise<void>
   await updateReadyIndex(storage, [key]);
 }
 
+export async function removeJarReady(storage: Storage, key: string): Promise<void> {
+  if (!key) return;
+  const run = readyIndexWriteQueue.catch(() => {}).then(async () => {
+    const current = parseReadyIndex(await storage.get(KV_JAR_READY_INDEX));
+    if (!current.keys.includes(key)) return;
+    await storage.put(KV_JAR_READY_INDEX, JSON.stringify({
+      version: JAR_CACHE_READY_VERSION,
+      updatedAt: new Date().toISOString(),
+      keys: current.keys.filter((candidate) => candidate !== key),
+    } satisfies JarReadyIndex));
+  });
+  readyIndexWriteQueue = run.catch(() => {});
+  return run;
+}
+
 async function fetchJarBytes(url: string): Promise<Uint8Array | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), JAR_PREFETCH_TIMEOUT_MS);
@@ -383,6 +409,17 @@ export async function prefetchJarBinaries(
       if (!url) continue;
       const bytes = await fetchJarBytes(url);
       if (!bytes) continue;
+      const validation = validateJarBytes(
+        bytes,
+        entry.md5 || (isMd5Key(entry.key) ? entry.key : null),
+      );
+      if (!validation.valid) {
+        console.log(
+          `[jar-proxy] Prefetch rejected ${entry.key}: zip=${validation.zipValid} md5=${validation.md5Verified}`,
+        );
+        await removeJarReady(storage, entry.key).catch(() => {});
+        continue;
+      }
       try {
         if (options.writeBinary) {
           await options.writeBinary(entry.key, bytes);

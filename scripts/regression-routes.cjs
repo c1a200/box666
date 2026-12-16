@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { buildSync } = require('esbuild');
 const crypto = require('crypto');
@@ -257,6 +258,7 @@ function makeApp(overrides = {}) {
           Object.entries(overrides.liveTextByKey).map(([key, text]) => [`live_txt:${key}`, text])
         )
       : {}),
+    ...(overrides.storageSeed || {}),
   }, overrides.storageOptions);
   const config = {
     adminToken: 'test-token',
@@ -952,7 +954,31 @@ async function readSites(response) {
     const keptType3 = jarOneConfig.sites.filter((site) => site.type === 3);
     assert(keptType3.length === 1, 'JAR=1 must retain exactly one type=3 site');
     assert(keptType3[0].key === 'bulk-source-000', 'JAR=1 must retain the highest-ranked type=3 site');
-    assert(jarOneConfig.spider === 'https://source.example/spider.jar', 'a remaining type=3 site must keep the global spider for client compatibility');
+    assert(!('spider' in jarOneConfig), 'a remaining type=3 site with its own JAR must not inherit the unused global spider');
+
+    const finalizedApp = makeApp({
+      mergedConfig: {
+        spider: 'https://source.example/unused-spider.jar',
+        sites: [
+          { key: 'bare-question', name: 'Bare', type: 1, api: 'https://vod.example/api.php/provide/vod?', searchable: 0 },
+          { key: 'normal-query', name: 'Query', type: 1, api: 'https://vod.example/api?ac=list', searchable: 0 },
+          { key: 'template-url', name: 'Template', type: 0, api: '{{HOST}}/api?', searchable: 0 },
+          { key: 'own-bare-question', name: 'Own JAR', type: 3, api: 'csp_X', jar: 'https://source.example/own.jar', searchable: 0 },
+        ],
+        lives: [],
+      },
+      quota: { startupMode: 'full', leanStartup: false, selectionMode: 'simple', maxSites: -1 },
+    }).app;
+    const finalizedConfig = await readConfig(await finalizedApp.request('https://box.example/'));
+    const finalizedByKey = new Map(finalizedConfig.sites.map((site) => [site.key, site]));
+    assert(finalizedByKey.get('bare-question').api === 'https://vod.example/api.php/provide/vod',
+      'delivered config must strip a bare trailing question mark from type 0/1 APIs');
+    assert(finalizedByKey.get('normal-query').api === 'https://vod.example/api?ac=list',
+      'delivered config must preserve normal query strings');
+    assert(finalizedByKey.get('template-url').api === '{{HOST}}/api?',
+      'delivered config must preserve template URLs');
+    assert(!('spider' in finalizedConfig),
+      'delivered config must remove the global spider when every type=3 site owns its JAR');
   }
 
   {
@@ -2883,6 +2909,122 @@ async function readSites(response) {
     }, gradeAll);
     assert(bucketed.map((site) => site.key).join(',') === 'bucket-dup-a,bucket-xml-next',
       'semantic dedupe must run before bucket caps so a duplicate cannot displace the next unique source');
+  }
+
+  {
+    // ── JAR 代理：坏缓存拦截、校验头、失败退避与缓存命中 ──
+    const originalFetch = global.fetch;
+    const originalCaches = globalThis.caches;
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    const unique = () => crypto.randomBytes(8).toString('hex');
+
+    const cacheStore = new Map();
+    const mockCache = {
+      async match(request) {
+        const hit = cacheStore.get(request.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(request, response) {
+        cacheStore.set(request.url, response.clone());
+      },
+      async delete(request) {
+        return cacheStore.delete(request.url);
+      },
+    };
+    globalThis.caches = { default: mockCache };
+
+    const cfBadKey = 'cfbad' + unique();
+    const cfGoodKey = 'cfgood' + unique();
+    const cfBadUrl = 'https://origin.example/' + cfBadKey + '.jar';
+    const cfGoodUrl = 'https://origin.example/' + cfGoodKey + '.jar';
+    let cfFetches = 0;
+    global.fetch = async (url) => {
+      cfFetches++;
+      if (String(url) === cfGoodUrl) return new Response(emptyZip, { status: 200 });
+      return new Response('not-a-zip', { status: 200 });
+    };
+    try {
+      const cf = makeApp({
+        storageSeed: {
+          ['jar:' + cfBadKey]: cfBadUrl,
+          ['jar:' + cfGoodKey]: cfGoodUrl,
+        },
+      });
+      cacheStore.set(
+        'https://box.example/jar/' + cfBadKey,
+        new Response('legacy-bad', { status: 200 }),
+      );
+      const firstBad = await cf.app.request('https://box.example/jar/' + cfBadKey);
+      assert(firstBad.status === 502, 'CF bad legacy cache should return 502, got ' + firstBad.status);
+      assert(!cacheStore.has('https://box.example/jar/' + cfBadKey), 'CF bad legacy cache should be deleted');
+      const firstRetryAfter = Number(firstBad.headers.get('retry-after'));
+      assert(firstRetryAfter > 0 && firstRetryAfter <= 60, 'CF JAR failure should expose Retry-After');
+      assert(cfFetches === 1, 'CF bad legacy cache should fall through to origin once');
+
+      const secondBad = await cf.app.request('https://box.example/jar/' + cfBadKey);
+      assert(secondBad.status === 502, 'CF repeated failed JAR should stay 502');
+      assert(cfFetches === 1, 'CF failure backoff must not refetch origin');
+      assert(Number(secondBad.headers.get('retry-after')) > 0, 'CF backoff response should keep Retry-After');
+
+      const goodFirst = await cf.app.request('https://box.example/jar/' + cfGoodKey);
+      assert(goodFirst.status === 200, 'CF valid JAR should return 200');
+      assert(goodFirst.headers.get('x-tvbox-jar-validated') === '1', 'CF valid JAR should carry validation header');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const goodSecond = await cf.app.request('https://box.example/jar/' + cfGoodKey);
+      assert(goodSecond.status === 200 && goodSecond.headers.get('x-tvbox-jar-validated') === '1',
+        'CF validated cache hit should keep validation header');
+      assert(cfFetches === 2, 'CF validated cache hit must not refetch origin');
+    } finally {
+      global.fetch = originalFetch;
+      if (originalCaches === undefined) delete globalThis.caches;
+      else globalThis.caches = originalCaches;
+    }
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvbox-jar-test-'));
+    const originalDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = dataDir;
+    const nodeBadKey = 'nodebad' + unique();
+    const nodeGoodKey = 'nodegood' + unique();
+    const nodeGoodUrl = 'https://origin.example/' + nodeGoodKey + '.jar';
+    let nodeFetches = 0;
+    global.fetch = async (url) => {
+      nodeFetches++;
+      if (String(url) === nodeGoodUrl) return new Response(emptyZip, { status: 200 });
+      return new Response('not-a-zip', { status: 200 });
+    };
+    try {
+      const node = makeApp({
+        config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+        storageSeed: {
+          ['jar:' + nodeBadKey]: 'https://origin.example/' + nodeBadKey + '.jar',
+          ['jar:' + nodeGoodKey]: nodeGoodUrl,
+        },
+      });
+      const badFirst = await node.app.request('https://render.example/jar/' + nodeBadKey);
+      assert(badFirst.status === 502, 'Node invalid origin JAR should return 502, got ' + badFirst.status);
+      assert(!fs.existsSync(path.join(dataDir, 'jars', nodeBadKey + '.jar')),
+        'Node invalid origin JAR must not be written to cache');
+      assert(nodeFetches === 1, 'Node invalid JAR should fetch origin once');
+
+      const badSecond = await node.app.request('https://render.example/jar/' + nodeBadKey);
+      assert(badSecond.status === 502 && Number(badSecond.headers.get('retry-after')) > 0,
+        'Node repeated JAR failure should return backoff response');
+      assert(nodeFetches === 1, 'Node failure backoff must not refetch origin');
+
+      const goodFirst = await node.app.request('https://render.example/jar/' + nodeGoodKey);
+      assert(goodFirst.status === 200 && goodFirst.headers.get('x-tvbox-jar-validated') === '1',
+        'Node valid JAR should return 200 with validation header');
+      assert(fs.existsSync(path.join(dataDir, 'jars', nodeGoodKey + '.jar')),
+        'Node valid JAR should be written to cache');
+      const goodSecond = await node.app.request('https://render.example/jar/' + nodeGoodKey);
+      assert(goodSecond.status === 200 && nodeFetches === 2, 'Node valid JAR cache hit must not refetch origin');
+    } finally {
+      global.fetch = originalFetch;
+      if (originalDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = originalDataDir;
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   }
 
   console.log('regression: route auth and source distribution checks passed');
