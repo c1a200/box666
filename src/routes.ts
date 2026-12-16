@@ -310,9 +310,8 @@ export function createApp(deps: AppDeps): Hono {
     : new MemoryCachedStorage(rawStorage);
 
   const origTriggerRefresh = deps.triggerRefresh;
-  deps.triggerRefresh = async () => {
+  const triggerRefresh = async () => {
     const result = await origTriggerRefresh();
-    storage.clear();
     return result ?? {
       started: true,
       running: false,
@@ -379,7 +378,6 @@ export function createApp(deps: AppDeps): Hono {
     // 旧运行输出与负缓存必须先失效，避免新策略/新清单被旧快速路径遮蔽。
     await storage.put(KV_LIVE_RUNTIME_EMPTY_AT, '');
     await storage.put(KV_LIVE_OUTPUT_FINGERPRINT, '');
-    storage.clear();
   }
 
   /**
@@ -1318,11 +1316,12 @@ export function createApp(deps: AppDeps): Hono {
     body: string,
     headers: Record<string, string>,
     ifNoneMatch?: string,
+    cachedEtag?: string,
   ): Promise<Response> {
     // 不手工压缩：Cloudflare 边缘可能在客户端未请求 gzip 时剥离
     // Content-Encoding，却保留压缩字节，导致 TVBox/影视仓 JSON 解析失败。
     // 始终保持原始 JSON，由平台按 Accept-Encoding 正常协商压缩。
-    const etag = await configEtag(body);
+    const etag = cachedEtag ?? await configEtag(body);
     const responseHeaders = {
       ...headers,
       ETag: etag,
@@ -1360,7 +1359,12 @@ export function createApp(deps: AppDeps): Hono {
     const cacheKey = configResponseCacheKey('startup', ctx.rootBaseUrl, ctx.authPrefix);
     const cachedResponse = storage.getCachedResponse(cacheKey);
     if (cachedResponse !== null) {
-      return configBody(cachedResponse, headers, c.req.header('If-None-Match'));
+      return configBody(
+        cachedResponse.body,
+        headers,
+        c.req.header('If-None-Match'),
+        cachedResponse.etag,
+      );
     }
 
     const liveMode = await loadLiveOutputMode();
@@ -1387,8 +1391,9 @@ export function createApp(deps: AppDeps): Hono {
       body = applyClientPresentationToConfig(startup, ctx);
     }
 
-    storage.putCachedResponse(cacheKey, body);
-    return configBody(body, headers, c.req.header('If-None-Match'));
+    const etag = await configEtag(body);
+    storage.putCachedResponse(cacheKey, body, etag);
+    return configBody(body, headers, c.req.header('If-None-Match'), etag);
   }
   const handleRootConfig = (c: any) => respondStartupConfig(c);
   app.get('/', handleRootConfig);
@@ -1551,7 +1556,12 @@ export function createApp(deps: AppDeps): Hono {
       const cacheKey = configResponseCacheKey('full', ctx.rootBaseUrl, ctx.authPrefix);
       const cachedResponse = storage.getCachedResponse(cacheKey);
       if (cachedResponse !== null) {
-        return configBody(cachedResponse, headers, c.req.header('If-None-Match'));
+        return configBody(
+          cachedResponse.body,
+          headers,
+          c.req.header('If-None-Match'),
+          cachedResponse.etag,
+        );
       }
 
       stage = 'prefetch-full-config';
@@ -1588,8 +1598,9 @@ export function createApp(deps: AppDeps): Hono {
         stage = 'serialize-response';
         body = applyClientPresentationToConfig(next, ctx);
       }
-      storage.putCachedResponse(cacheKey, body);
-      return configBody(body, headers, c.req.header('If-None-Match'));
+      const etag = await configEtag(body);
+      storage.putCachedResponse(cacheKey, body, etag);
+      return configBody(body, headers, c.req.header('If-None-Match'), etag);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       logger.errorFields('routes', 'config-full-failed', { stage, message });
@@ -1859,7 +1870,6 @@ export function createApp(deps: AppDeps): Hono {
       vercel: body.vercel?.replace(/\/+$/, '') || undefined,
     };
     await storage.put(KV_EDGE_PROXIES, JSON.stringify(clean));
-    storage.clear();
     return c.json({ success: true, ...clean });
   });
 
@@ -4169,7 +4179,6 @@ export function createApp(deps: AppDeps): Hono {
       gradient: body.gradient || '',
     };
     await storage.put(KV_BG_SETTINGS, JSON.stringify(cfg));
-    storage.clear();
     return c.json({ success: true, ...cfg });
   });
 
@@ -4200,7 +4209,7 @@ export function createApp(deps: AppDeps): Hono {
     try {
       // 等待入口确认聚合已进入 running（或已有任务正在运行），再返回 202；
       // 不能让“调度 Promise 已创建”冒充“任务已真正启动”。
-      const result = await deps.triggerRefresh();
+      const result = await triggerRefresh();
       const normalized: AggregationTriggerResult = result ?? {
         started: true,
         running: false,
@@ -4405,7 +4414,6 @@ export function createApp(deps: AppDeps): Hono {
     const overrides = await loadLiveAttachOverrides();
     overrides[code] = body.enabled;
     await storage.put(KV_LIVE_ATTACH_AUTH, JSON.stringify(overrides));
-    storage.clear();
     return c.json({ success: true, code, enabled: body.enabled });
   });
 
@@ -4498,7 +4506,7 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ success: true, disabled: body.disabled, patched: true });
     }
     await markOutputDirty();
-    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    try { await triggerRefresh(); } catch { /* best effort */ }
     return c.json({ success: true, disabled: body.disabled, patched: false });
   });
 
@@ -4521,7 +4529,7 @@ export function createApp(deps: AppDeps): Hono {
     await markOutputDirty();
     // 开关影响源集合，先按当前候选树立即重建；随后再触发完整聚合刷新。
     const rebuild = await rebuildLiveOutputSafe('ignore-aggregated-lives');
-    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    try { await triggerRefresh(); } catch { /* best effort */ }
     return c.json({ success: true, ignore: body.ignore, rebuild });
   });
 
@@ -4545,7 +4553,7 @@ export function createApp(deps: AppDeps): Hono {
     await markOutputDirty();
     // 模式影响每个频道的线路聚合方式，先立即重建，避免旧模式输出继续命中断路。
     const rebuild = await rebuildLiveOutputSafe('merge-mode');
-    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    try { await triggerRefresh(); } catch { /* best effort */ }
     return c.json({ success: true, mode, rebuild });
   });
 
@@ -4562,7 +4570,6 @@ export function createApp(deps: AppDeps): Hono {
     }
     const body = await c.req.json<{ enabled: boolean }>();
     await storage.put(KV_SMART_BASE_URL_ENABLED, body.enabled ? 'true' : 'false');
-    storage.clear();
     return c.json({ success: true, enabled: body.enabled });
   });
 

@@ -8,7 +8,16 @@ const fs = require('fs');
 
 const pkg = require(path.join(__dirname, '..', 'package.json'));
 let commit = 'unknown';
-const injectedCommit = (process.env.GIT_COMMIT || process.env.GITHUB_SHA || '').trim().slice(0, 7);
+const injectedCommit = [
+  process.env.GIT_COMMIT,
+  process.env.GITHUB_SHA,
+  process.env.RENDER_GIT_COMMIT,
+  process.env.CF_PAGES_COMMIT_SHA,
+  process.env.VERCEL_GIT_COMMIT_SHA,
+]
+  .map((value) => (value || '').trim())
+  .find(Boolean)
+  ?.slice(0, 7) || '';
 if (injectedCommit) {
   commit = injectedCommit;
 } else {

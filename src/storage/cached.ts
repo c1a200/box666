@@ -10,13 +10,112 @@ export type StorageCache = Map<string, MemoryCacheEntry>;
 
 interface ResponseCacheEntry {
   body: string;
+  etag: string;
   expiresAt: number;
+}
+
+export interface CachedConfigResponse {
+  body: string;
+  etag: string;
 }
 
 // 最终配置响应独立于底层 KV 读缓存计 TTL。底层仍保持短缓存以尽快感知写入，
 // 已生成的配置响应可稳定复用 30 秒，并与 HTTP Cache-Control 对齐。
 export const RESPONSE_CACHE_TTL_MS = 30000;
 const RESPONSE_CACHE_MAX_ENTRIES = 32;
+
+// 最终配置响应会读取这些键来生成或裁剪下发内容，写入后必须失效。
+const CONFIG_RESPONSE_DEPENDENCY_KEYS = new Set([
+  'merged_config',
+  'merged_config_full',
+  'startup_site_pool',
+  'blacklist',
+  'client_auth_distribution',
+  'credential_distribution',
+  'search_quota',
+  'search_quality_pool',
+  'search_quality_candidates',
+  'live_distribution',
+  'live_attach_auth',
+  'live_proxy_manifest',
+  'live_merged_data',
+  'live_merged_txt',
+  'live_runtime_txt',
+  'live_runtime_empty_at',
+  'live_merged_txt_version',
+  'live_runtime_txt_version',
+  'live_output_fingerprint',
+  'live_disabled',
+  'live_merge_mode',
+  'ignore_aggregated_lives',
+  'channel_merged_tree',
+  'channel_runtime_tree',
+  'channel_candidate_urls',
+  'channel_speed_map',
+  'channel_quality_snapshot',
+  'name_transform',
+  'group_order',
+  'dedup_config',
+  'edge_proxies',
+]);
+const CONFIG_RESPONSE_DEPENDENCY_PREFIXES = ['live_txt:'];
+
+// 后台状态、日志、测速工作区和 JAR 缓存不参与当前最终配置正文；
+// 这些高频写入不能反复清空已经生成的配置响应。
+const CONFIG_RESPONSE_INDEPENDENT_KEYS = new Set([
+  'source_urls',
+  'last_update',
+  'last_update_error',
+  'aggregation_status',
+  'manual_sources',
+  'maccms_sources',
+  'live_sources',
+  'live_scraped',
+  'source_health',
+  'source_url_blacklist',
+  'speed_test_enabled',
+  'cron_interval',
+  'cron_time',
+  'search_quality_snapshot',
+  'search_quality_schedule',
+  'search_quality_status',
+  'search_quota_report',
+  'parse_health_report',
+  'channel_probe_working_map',
+  'channel_probe_enabled',
+  'channel_probe_interval',
+  'channel_probe_schedule',
+  'channel_probe_status',
+  'live_merge_report',
+  'live_source_cache',
+  'live_prepare_state',
+  'live_prepare_inputs',
+  'agg_logs',
+  'site_snapshot',
+  'dirty_marker',
+  'site_health_map',
+  'site_probe_depth',
+  'site_auto_clean',
+  'builder_source_map',
+  'site_upstream_map',
+  'jar_url_index',
+  'jar_ready_index',
+]);
+const CONFIG_RESPONSE_INDEPENDENT_PREFIXES = [
+  'jar:',
+  'jar_bin:',
+  'live:',
+  'aggregation_status:',
+];
+
+function configResponseAffectedByWrite(key: string): boolean {
+  if (CONFIG_RESPONSE_DEPENDENCY_KEYS.has(key)) return true;
+  if (CONFIG_RESPONSE_DEPENDENCY_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
+  if (CONFIG_RESPONSE_INDEPENDENT_KEYS.has(key)) return false;
+  if (CONFIG_RESPONSE_INDEPENDENT_PREFIXES.some((prefix) => key.startsWith(prefix))) return false;
+  // 未知键保守失效，避免新配置输入接入后仍返回旧正文。
+  return true;
+}
 
 // CF 每次请求都会创建新的 MemoryCachedStorage，但同一 isolate 复用同一个
 // StorageCache。把最终配置响应挂在这个共享对象上，才能跨请求命中。
@@ -112,16 +211,16 @@ export class MemoryCachedStorage implements Storage {
     if (forced) await forced.call(this.delegate, key, value);
     else await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
-    this.responseCache.clear();
+    if (configResponseAffectedByWrite(key)) this.responseCache.clear();
   }
 
   async put(key: string, value: string): Promise<void> {
     await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
-    this.responseCache.clear();
+    if (configResponseAffectedByWrite(key)) this.responseCache.clear();
   }
 
-  getCachedResponse(key: string): string | null {
+  getCachedResponse(key: string): CachedConfigResponse | null {
     const entry = this.responseCache.get(key);
     if (!entry) return null;
     const now = Date.now();
@@ -132,13 +231,13 @@ export class MemoryCachedStorage implements Storage {
     // LRU：命中后移到末尾，容量不足时优先淘汰最久未用的响应。
     this.responseCache.delete(key);
     this.responseCache.set(key, entry);
-    return entry.body;
+    return { body: entry.body, etag: entry.etag };
   }
 
-  putCachedResponse(key: string, body: string): void {
+  putCachedResponse(key: string, body: string, etag: string): void {
     const now = Date.now();
     this.responseCache.delete(key);
-    this.responseCache.set(key, { body, expiresAt: now + RESPONSE_CACHE_TTL_MS });
+    this.responseCache.set(key, { body, etag, expiresAt: now + RESPONSE_CACHE_TTL_MS });
     if (this.responseCache.size > RESPONSE_CACHE_MAX_ENTRIES) {
       pruneResponseCache(this.responseCache, now);
     }

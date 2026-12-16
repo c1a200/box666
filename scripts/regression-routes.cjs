@@ -429,6 +429,70 @@ async function readSites(response) {
   }
 
   {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'initial root response should be cached');
+    const firstEtag = first.headers.get('etag');
+    const firstBody = await first.text();
+
+    // 非配置键写入（日志、JAR 映射、后台状态）不得清空最终配置响应缓存。
+    await cached.put('agg_logs', '[]');
+    await cached.put('jar:response-cache-key', 'https://origin.example/plugin.jar');
+    await cached.put('aggregation_status', JSON.stringify({ state: 'running' }));
+    cached.accessedKeys = [];
+    const afterIndependent = await tracked.app.request('https://box.example/');
+    assert(afterIndependent.status === 200 && await afterIndependent.text() === firstBody,
+      'non-config put() writes must preserve cached root response');
+    assert(afterIndependent.headers.get('etag') === firstEtag,
+      'non-config put() writes must preserve cached root ETag');
+    assert(!cached.accessedKeys.includes('merged_config'),
+      'non-config put() writes must not force config state reload; accessed=' + cached.accessedKeys.join(','));
+
+    // putForced 也遵循同一依赖分类。
+    await cached.putForced('jar_bin:response-cache-key', 'AAAA');
+    cached.accessedKeys = [];
+    const afterForcedIndependent = await tracked.app.request('https://box.example/');
+    assert(afterForcedIndependent.status === 200 && await afterForcedIndependent.text() === firstBody,
+      'non-config putForced() write must preserve cached root response');
+    assert(!cached.accessedKeys.includes('merged_config'),
+      'non-config putForced() write must not force config state reload; accessed=' + cached.accessedKeys.join(','));
+
+    // 配置依赖键必须立即失效缓存并读取新正文。
+    await cached.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.accessedKeys = [];
+    const afterDependency = await tracked.app.request('https://box.example/');
+    assert(afterDependency.status === 200, 'root config after dependency put() should return 200');
+    const afterDependencyBody = await afterDependency.json();
+    assert(!afterDependencyBody.sites.some((site) => site.key === 'source-good'),
+      'dependency put() must invalidate cached config and apply new quota');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'dependency put() must force a fresh config state load');
+
+    // 再次命中缓存后，依赖键的 putForced 同样必须失效。
+    cached.accessedKeys = [];
+    const refreshed = await tracked.app.request('https://box.example/');
+    assert(refreshed.status === 200, 'root config should be cached again after dependency refresh');
+    await cached.putForced('search_quota', JSON.stringify({ blockedKeys: [] }));
+    cached.accessedKeys = [];
+    const afterForcedDependency = await tracked.app.request('https://box.example/');
+    assert(afterForcedDependency.status === 200, 'root config after dependency putForced() should return 200');
+    const afterForcedDependencyBody = await afterForcedDependency.json();
+    assert(afterForcedDependencyBody.sites.some((site) => site.key === 'source-good'),
+      'dependency putForced() must invalidate cached config and restore blocked source');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'dependency putForced() must force a fresh config state load');
+
+    // 配置依赖前缀（live_txt:）同样必须失效缓存。
+    await cached.put('live_txt:response-cache-key', '央视,#genre#\nCCTV-1,http://live.example/1');
+    cached.accessedKeys = [];
+    const afterLiveText = await tracked.app.request('https://box.example/');
+    assert(afterLiveText.status === 200, 'root config after live_txt write should return 200');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'live_txt: dependency prefix must invalidate cached config');
+  }
+
+  {
     const faulty = makeApp({ storageClass: FaultyCachedStorage });
     const cached = FaultyCachedStorage.last;
     cached.failuresRemaining = 2;

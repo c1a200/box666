@@ -30,6 +30,8 @@ buildSync({
 const {
   KV_JAR_URL_INDEX,
   lookupJarUrl,
+  normalizeJarRequestKey,
+  prefetchJarBinaries,
   rewriteJarUrls,
 } = require(jarProxyOutfile);
 const { shouldSyncToRemote } = require(hybridOutfile);
@@ -64,13 +66,22 @@ class MemoryStorage {
   });
   store.localWriteBackfill = true;
 
-  await rewriteJarUrls({
+  const rewritten = await rewriteJarUrls({
     spider: secondUrl + ';md5;' + secondKey,
     sites: [
       { key: 'jar-a', name: 'A', type: 3, api: 'csp_A', jar: firstUrl + ';md5;' + firstKey },
       { key: 'jar-b', name: 'B', type: 3, api: 'csp_B', jar: secondUrl + ';md5;' + secondKey },
     ],
   }, 'https://box.example', store);
+
+  assert(
+    rewritten.spider === `https://box.example/jar/${secondKey}.jar;md5;${secondKey}`,
+    'rewriteJarUrls must emit .jar proxy paths and preserve spider md5 metadata',
+  );
+  assert(
+    rewritten.sites[1].jar === `https://box.example/jar/${secondKey}.jar;md5;${secondKey}`,
+    'rewriteJarUrls must emit .jar proxy paths and preserve per-site md5 metadata',
+  );
 
   const indexAfterRewrite = JSON.parse(await store.get(KV_JAR_URL_INDEX));
   assert(indexAfterRewrite.mappings[firstKey] === firstUrl,
@@ -106,6 +117,49 @@ class MemoryStorage {
     'individual jar:<key> mappings must remain local-only');
   assert(shouldSyncToRemote('jar_bin:' + secondKey) === false,
     'JAR binary cache entries must remain local-only');
+
+  assert(normalizeJarRequestKey('abc.jar') === 'abc',
+    'normalizeJarRequestKey must strip a .jar suffix');
+  assert(normalizeJarRequestKey('ABC.JAR;md5;1234') === 'ABC',
+    'normalizeJarRequestKey must strip an uppercase .jar suffix and md5 metadata');
+  assert(normalizeJarRequestKey('abc;pk;1') === 'abc',
+    'normalizeJarRequestKey must strip pk metadata');
+  assert(normalizeJarRequestKey('  abc.jar;MD5;ff  ') === 'abc',
+    'normalizeJarRequestKey must tolerate whitespace and uppercase metadata markers');
+
+  const prefetchStore = new MemoryStorage({
+    jar_ready_index: JSON.stringify({
+      version: 'ready-v1',
+      updatedAt: '2026-12-17T00:00:00.000Z',
+      keys: ['ready-key'],
+    }),
+  });
+  const fetchedUrls = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+  };
+  try {
+    await prefetchJarBinaries(prefetchStore, [
+      { key: 'ready-key', url: 'https://origin.example/ready.jar' },
+      { key: 'pending-1', url: 'https://origin.example/one.jar' },
+      { key: 'pending-2', url: 'https://origin.example/two.jar' },
+      { key: 'pending-3', url: 'https://origin.example/three.jar' },
+    ], {
+      maxEntries: 2,
+      concurrency: 1,
+    });
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert(fetchedUrls.join(',') === 'https://origin.example/one.jar,https://origin.example/two.jar',
+    'prefetchJarBinaries must skip ready entries and limit only unresolved entries; got ' + fetchedUrls.join(','));
+  assert(await prefetchStore.get('jar_bin:pending-1') !== null
+    && await prefetchStore.get('jar_bin:pending-2') !== null,
+    'prefetchJarBinaries must persist the bounded pending JAR binaries');
+  assert(await prefetchStore.get('jar_bin:pending-3') === null,
+    'prefetchJarBinaries must not fetch unresolved entries beyond maxEntries');
 
   console.log('regression: JAR proxy recovery checks passed');
 })().catch((error) => {

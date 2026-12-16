@@ -3080,11 +3080,107 @@ async function testLiveFingerprintIncludesCategoryPins() {
   assert(baseline !== channelUrlLimited, 'per-channel URL limit changes must change live output fingerprint');
 }
 
+async function testLiveFingerprintIncludesSelectedSourceTexts() {
+  const memory = new Map();
+  const selectedKey = 'selected-text-fingerprint-key';
+  const unselectedKey = 'unselected-text-fingerprint-key';
+  const oldSelectedUrl = 'http://selected-fingerprint.example/1.m3u8';
+  const newSelectedUrl = 'http://selected-fingerprint.example/2.m3u8';
+  const unselectedUrl = 'http://unselected-fingerprint.example/1.m3u8';
+  const channelTree = [{
+    group: '央视',
+    channels: [{ name: 'CCTV-1', urls: [oldSelectedUrl, newSelectedUrl, unselectedUrl] }],
+  }];
+  const speedMap = Object.fromEntries(
+    [oldSelectedUrl, newSelectedUrl, unselectedUrl].map((url, index) => [url, {
+      speedMs: 100 + index,
+      probedAt: '2026-11-24T00:00:00.000Z',
+      kind: 'm3u8',
+      verification: 'media',
+      probeVersion: CURRENT_PROBE_VERSION,
+    }]),
+  );
+  memory.set('live_merge_mode', 'separated');
+  memory.set('live_proxy_manifest', JSON.stringify({
+    version: 4,
+    signature: 'selected-text-fingerprint',
+    entries: [
+      entry(90, {
+        key: selectedKey,
+        name: '选中源',
+        url: 'https://live.example/selected-fingerprint.txt',
+        textReady: true,
+        health: 'healthy',
+        everSucceeded: true,
+        successfulAt: '2026-11-24T00:00:00.000Z',
+      }),
+      entry(91, {
+        key: unselectedKey,
+        name: '未选中源',
+        url: 'https://live.example/unselected-fingerprint.txt',
+        textReady: true,
+        health: 'healthy',
+        everSucceeded: true,
+        successfulAt: '2026-11-24T00:00:00.000Z',
+      }),
+    ],
+  }));
+  memory.set('live_txt:' + selectedKey, '央视,#genre#\nCCTV-1,' + oldSelectedUrl);
+  memory.set('live_txt:' + unselectedKey, '央视,#genre#\nCCTV-1,' + unselectedUrl);
+  memory.set('channel_merged_tree', JSON.stringify(channelTree));
+  memory.set('channel_speed_map', JSON.stringify(speedMap));
+  const storage = {
+    async get(key) { return memory.has(key) ? memory.get(key) : null; },
+    async put(key, value) { memory.set(key, String(value)); },
+  };
+  const { rebuildLiveOutput } = require(outputOutfile);
+  const policy = {
+    selectionMode: 'simple',
+    maxSources: -1,
+    maxUrlsPerChannel: 9,
+    blockedKeys: [unselectedKey],
+  };
+
+  const baseline = await computeLiveOutputFingerprint(storage, policy);
+  const baselineOutput = await rebuildLiveOutput(storage, { policy });
+  assert(baselineOutput.txt.includes(oldSelectedUrl), 'baseline live output must contain the selected source line');
+  assert(!baselineOutput.txt.includes(unselectedUrl), 'baseline live output must exclude the unselected source');
+
+  // 未选中源的正文变化不应影响指纹或触发重写。
+  memory.set(
+    'live_txt:' + unselectedKey,
+    '央视,#genre#\nCCTV-1,' + unselectedUrl + '#changed',
+  );
+  const afterUnselectedFingerprint = await computeLiveOutputFingerprint(storage, policy);
+  assert(afterUnselectedFingerprint === baseline,
+    'unselected source text must not change live output fingerprint');
+  const afterUnselectedRebuild = await rebuildLiveOutput(storage, { policy });
+  assert(afterUnselectedRebuild.changed === false,
+    'unselected source text change must not rewrite live output');
+  assert(afterUnselectedRebuild.fingerprint === baseline,
+    'unselected source text change must keep the published live output fingerprint');
+
+  // 已选中源的正文变化必须进入指纹并触发输出重写。
+  memory.set('live_txt:' + selectedKey, '央视,#genre#\nCCTV-1,' + newSelectedUrl);
+  const afterSelectedFingerprint = await computeLiveOutputFingerprint(storage, policy);
+  assert(afterSelectedFingerprint !== baseline,
+    'selected source text change must change live output fingerprint');
+  const afterSelectedRebuild = await rebuildLiveOutput(storage, { policy });
+  assert(afterSelectedRebuild.changed === true,
+    'selected source text change must rewrite live output');
+  assert(afterSelectedRebuild.fingerprint === afterSelectedFingerprint,
+    'rebuilt live output must publish the new selected-text fingerprint');
+  assert(afterSelectedRebuild.txt.includes(newSelectedUrl)
+    && !afterSelectedRebuild.txt.includes(oldSelectedUrl),
+  'rebuilt output must follow the current selected source text');
+}
+
 async function main() {
   await testMergedLiveOutputLimitsEachChannel();
   await testCanonicalChannelLimitAfterPlaybackRanking();
   await testConfiguredOutputLimitInBothModes();
   await testLiveFingerprintIncludesCategoryPins();
+  await testLiveFingerprintIncludesSelectedSourceTexts();
   await testHttpBodyClassification();
   await testHttpStatusClassification();
   await testDirectPathFailureClassification();

@@ -13,6 +13,8 @@ const JAR_URL_INDEX_VERSION = 'jar-url-index-v1';
 const JAR_PREFETCH_CONCURRENCY = 3;
 const JAR_PREFETCH_TIMEOUT_MS = 8000;
 const JAR_PREFETCH_MAX_BYTES = 8 * 1024 * 1024;
+export const JAR_PREFETCH_CF_MAX_ENTRIES = 8;
+export const JAR_PREFETCH_NODE_MAX_ENTRIES = 64;
 
 /**
  * 解析 spider/jar 字符串
@@ -77,7 +79,7 @@ function buildRewrittenSpider(
   const key = urlKeyMap.get(parsed.url);
   if (!key) return null;
 
-  const proxyUrl = `${workerBaseUrl.replace(/\/$/, '')}/jar/${key}`;
+  const proxyUrl = `${workerBaseUrl.replace(/\/$/, '')}/jar/${encodeURIComponent(key)}.jar`;
   if (parsed.md5) {
     return `${parsed.prefix}${proxyUrl};md5;${parsed.md5}`;
   }
@@ -353,15 +355,19 @@ export async function prefetchJarBinaries(
   options: {
     writeBinary?: (key: string, bytes: Uint8Array) => Promise<void>;
     concurrency?: number;
+    maxEntries?: number;
   } = {},
 ): Promise<void> {
   const unique = new Map(entries.map((entry) => [entry.key, entry]));
   const ready = await loadJarReadyKeys(storage);
-  const pending = [...unique.values()].filter((entry) => {
+  let pending = [...unique.values()].filter((entry) => {
     if (!entry.key || ready.has(entry.key)) return false;
     if (entry.url && /\/jar\//i.test(entry.url)) return false;
     return true;
   });
+  if (options.maxEntries !== undefined && Number.isFinite(options.maxEntries)) {
+    pending = pending.slice(0, Math.max(0, Math.floor(options.maxEntries)));
+  }
   if (pending.length === 0) {
     console.log('[jar-proxy] Prefetch: all JARs already ready');
     return;
@@ -424,8 +430,11 @@ export async function lookupJarUrl(key: string, storage: Storage): Promise<strin
  * 这些后缀属于 spider 描述，不是 KV 中的 JAR key。
  */
 export function normalizeJarRequestKey(rawKey: string): string {
-  const suffixIndex = rawKey.search(/;(?:md5|pk);/i);
-  return suffixIndex >= 0 ? rawKey.substring(0, suffixIndex) : rawKey;
+  let key = rawKey.trim();
+  const suffixIndex = key.search(/;(?:md5|pk)(?:;|$)/i);
+  if (suffixIndex >= 0) key = key.substring(0, suffixIndex);
+  if (/\.jar$/i.test(key)) key = key.slice(0, -4);
+  return key;
 }
 
 /**
