@@ -8,8 +8,8 @@ workers_dev = true
 # 取消注释并替换为你自己的域名和 Zone ID
 routes = [
   { pattern = "tvbox.176111.xyz", zone_name = "176111.xyz", custom_domain = true },
-  # Render 入口保持现有 CNAME 代理，由 Worker 缓存配置并回源 box666.onrender.com
-  { pattern = "box.176111.xyz/*", zone_name = "176111.xyz" }
+  # Render 入口必须由 Worker 接管，否则同域 CNAME 直连 Render 会绕过边缘缓存
+  { pattern = "box.176111.xyz", zone_name = "176111.xyz", custom_domain = true }
 ]
 
 [triggers]
