@@ -137,6 +137,8 @@ async function flush(context) {
       'cached CORS header must be preserved');
     assert(second.headers.get('x-tvbox-edge-cached-at') === null,
       'internal edge-cache timestamp must not leak to clients');
+    assert(second.headers.get('x-tvbox-origin-cache-control') === null,
+      'internal origin cache-control metadata must not leak to clients');
 
     await serveConfigWithEdgeCache(
       new Request('https://other.example/config-full.json'),
@@ -173,6 +175,8 @@ async function flush(context) {
       '304 edge-cache response must keep its download header');
     assert(notModified.headers.get('content-length') === null,
       '304 edge-cache response must not carry the cached 200 content length');
+    assert(notModified.headers.get('x-tvbox-origin-cache-control') === null,
+      '304 edge-cache response must not leak internal cache metadata');
 
     await serveConfigWithEdgeCache(
       new Request('https://box.example/config-full.json', {
@@ -191,11 +195,20 @@ async function flush(context) {
     const context = createContext();
     let now = 1000;
     let calls = 0;
+    const staleContext = createContext();
+    let releaseRefresh;
+    const refreshGate = new Promise((resolve) => {
+      releaseRefresh = resolve;
+    });
     const compute = async () => {
       calls++;
+      if (calls === 2) await refreshGate;
       return new Response('body-' + calls, {
         status: 200,
-        headers: { ETag: '"etag-' + calls + '"', 'Cache-Control': 'public, max-age=30' },
+        headers: {
+          ETag: '"etag-' + calls + '"',
+          'Cache-Control': 'public, max-age=30, stale-while-revalidate=300',
+        },
       });
     };
 
@@ -207,15 +220,86 @@ async function flush(context) {
     );
     await flush(context);
     now += 30000;
+    const stale = await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json'),
+      staleContext,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(stale.status === 200 && await stale.text() === 'body-1',
+      'stale edge cache entries must return immediately during revalidation');
+    assert(stale.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=300',
+      'stale responses must preserve the client cache-control policy');
+    const duplicate = await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json?duplicate=1'),
+      staleContext,
+      compute,
+      { cache, now: () => now + 100 },
+    );
+    assert(await duplicate.text() === 'body-1' && staleContext.tasks.length === 1,
+      'concurrent stale requests must reuse one background refresh');
+    releaseRefresh();
+    await flush(staleContext);
+    assert(calls === 2, 'expired edge cache entries must trigger exactly one background recompute');
+
+    const fresh = await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json'),
+      context,
+      compute,
+      { cache, now: () => now + 200 },
+    );
+    assert(await fresh.text() === 'body-2' && fresh.headers.get('etag') === '"etag-2"',
+      'the refreshed response must become the next cache hit');
+
+    now += 40000;
+    const staleAgain = await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json'),
+      staleContext,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(await staleAgain.text() === 'body-2',
+      'a second expired entry must also serve stale before revalidation');
+    await flush(staleContext);
+    const refreshAgain = await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json'),
+      context,
+      compute,
+      { cache, now: () => now + 1 },
+    );
+    assert(await refreshAgain.text() === 'body-3',
+      'background refresh state must be released after a completed refresh');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
+    const compute = async () => {
+      calls++;
+      return new Response('expired-body-' + calls, {
+        status: 200,
+        headers: { ETag: '"expired-' + calls + '"' },
+      });
+    };
+
+    await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json'),
+      context,
+      compute,
+      { cache, now: () => now, ttlMs: 1000, staleWhileRevalidateMs: 2000 },
+    );
+    await flush(context);
+    now += 3000;
     const expired = await serveConfigWithEdgeCache(
       new Request('https://box.example/index.json'),
       context,
       compute,
-      { cache, now: () => now },
+      { cache, now: () => now, ttlMs: 1000, staleWhileRevalidateMs: 2000 },
     );
-    await flush(context);
-    assert(calls === 2 && await expired.text() === 'body-2',
-      'edge cache entries must be recomputed at the 30 second boundary');
+    assert(calls === 2 && await expired.text() === 'expired-body-2',
+      'entries past the stale window must block for a synchronous refresh');
   }
 
   {

@@ -1,5 +1,7 @@
 const CONFIG_EDGE_CACHE_TTL_MS = 30000;
+const CONFIG_EDGE_STALE_TTL_MS = 5 * 60 * 1000;
 const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
+const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';
 const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json))?\/?)$/;
 
 export interface EdgeResponseCache {
@@ -15,6 +17,7 @@ export interface EdgeCacheExecutionContext {
 export interface ConfigEdgeCacheOptions {
   cache?: EdgeResponseCache | null;
   ttlMs?: number;
+  staleWhileRevalidateMs?: number;
   now?: () => number;
 }
 
@@ -46,6 +49,9 @@ function matchesIfNoneMatch(header: string | null, etag: string): boolean {
 function clientHeaders(source: Headers, omitBodyHeaders = false): Headers {
   const headers = new Headers(source);
   headers.delete(CACHED_AT_HEADER);
+  const originalCacheControl = headers.get(ORIGIN_CACHE_CONTROL_HEADER);
+  headers.delete(ORIGIN_CACHE_CONTROL_HEADER);
+  if (originalCacheControl !== null) headers.set('Cache-Control', originalCacheControl);
   if (omitBodyHeaders) headers.delete('Content-Length');
   return headers;
 }
@@ -54,6 +60,100 @@ function defaultEdgeCache(): EdgeResponseCache | null {
   if (typeof caches === 'undefined') return null;
   const edgeCaches = caches as unknown as { default?: EdgeResponseCache };
   return edgeCaches.default || null;
+}
+
+const pendingRefreshes = new WeakMap<EdgeResponseCache, Map<string, Promise<void>>>();
+
+function pendingRefreshesFor(cache: EdgeResponseCache): Map<string, Promise<void>> {
+  let pending = pendingRefreshes.get(cache);
+  if (!pending) {
+    pending = new Map();
+    pendingRefreshes.set(cache, pending);
+  }
+  return pending;
+}
+
+function cacheableResponse(
+  response: Response,
+  cachedAt: number,
+  ttlMs: number,
+  staleMs: number,
+): Response {
+  const cloned = response.clone();
+  const headers = new Headers(cloned.headers);
+  const originalCacheControl = headers.get('Cache-Control');
+  if (originalCacheControl !== null) {
+    headers.set(ORIGIN_CACHE_CONTROL_HEADER, originalCacheControl);
+  }
+  const storageTtlMs = Math.max(1, ttlMs) + Math.max(0, staleMs);
+  headers.set('Cache-Control', `public, max-age=${Math.ceil(storageTtlMs / 1000)}`);
+  headers.set(CACHED_AT_HEADER, String(cachedAt));
+  return new Response(cloned.body, {
+    status: cloned.status,
+    statusText: cloned.statusText,
+    headers,
+  });
+}
+
+function responseFromCache(
+  request: Request,
+  cached: Response,
+): Response {
+  const etag = cached.headers.get('ETag') || '';
+  if (matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: clientHeaders(cached.headers, true),
+    });
+  }
+  return new Response(cached.body, {
+    status: cached.status,
+    statusText: cached.statusText,
+    headers: clientHeaders(cached.headers),
+  });
+}
+
+function waitUntil(executionCtx: EdgeCacheExecutionContext, task: Promise<void>): void {
+  try {
+    executionCtx.waitUntil(task);
+  } catch {
+    void task;
+  }
+}
+
+function refreshCacheInBackground(
+  cache: EdgeResponseCache,
+  cacheRequest: Request,
+  compute: () => Response | Promise<Response>,
+  executionCtx: EdgeCacheExecutionContext,
+  now: () => number,
+  ttlMs: number,
+  staleMs: number,
+): void {
+  const pending = pendingRefreshesFor(cache);
+  const key = cacheRequest.url;
+  if (pending.has(key)) return;
+
+  let task!: Promise<void>;
+  task = (async () => {
+    const response = await compute();
+    if (response.status !== 200) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // The background refresh is best effort.
+      }
+      return;
+    }
+    const cacheable = cacheableResponse(response, now(), ttlMs, staleMs);
+    await cache.put(cacheRequest, cacheable);
+  })()
+    .catch(() => undefined)
+    .finally(() => {
+      if (pending.get(key) === task) pending.delete(key);
+    });
+  pending.set(key, task);
+  waitUntil(executionCtx, task);
 }
 
 export async function serveConfigWithEdgeCache(
@@ -69,6 +169,7 @@ export async function serveConfigWithEdgeCache(
 
   const now = options.now || Date.now;
   const ttlMs = options.ttlMs ?? CONFIG_EDGE_CACHE_TTL_MS;
+  const staleMs = options.staleWhileRevalidateMs ?? CONFIG_EDGE_STALE_TTL_MS;
   const cacheRequest = new Request(configEdgeCacheUrl(request), { method: 'GET' });
 
   try {
@@ -77,18 +178,19 @@ export async function serveConfigWithEdgeCache(
       const cachedAt = Number(cached.headers.get(CACHED_AT_HEADER));
       const age = now() - cachedAt;
       if (Number.isFinite(cachedAt) && age >= 0 && age < ttlMs) {
-        const etag = cached.headers.get('ETag') || '';
-        if (matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
-          return new Response(null, {
-            status: 304,
-            headers: clientHeaders(cached.headers, true),
-          });
-        }
-        return new Response(cached.body, {
-          status: cached.status,
-          statusText: cached.statusText,
-          headers: clientHeaders(cached.headers),
-        });
+        return responseFromCache(request, cached);
+      }
+      if (Number.isFinite(cachedAt) && age >= ttlMs && age < ttlMs + staleMs) {
+        refreshCacheInBackground(
+          cache,
+          cacheRequest,
+          compute,
+          executionCtx,
+          now,
+          ttlMs,
+          staleMs,
+        );
+        return responseFromCache(request, cached);
       }
       await cache.delete(cacheRequest).catch(() => false);
     }
@@ -99,19 +201,8 @@ export async function serveConfigWithEdgeCache(
   const response = await compute();
   if (response.status !== 200) return response;
 
-  const cloned = response.clone();
-  const headers = new Headers(cloned.headers);
-  headers.set(CACHED_AT_HEADER, String(now()));
-  const cacheable = new Response(cloned.body, {
-    status: cloned.status,
-    statusText: cloned.statusText,
-    headers,
-  });
+  const cacheable = cacheableResponse(response, now(), ttlMs, staleMs);
   const putTask = cache.put(cacheRequest, cacheable).catch(() => undefined);
-  try {
-    executionCtx.waitUntil(putTask);
-  } catch {
-    void putTask;
-  }
+  waitUntil(executionCtx, putTask);
   return response;
 }
