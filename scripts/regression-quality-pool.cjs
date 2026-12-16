@@ -313,6 +313,82 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
         assert(probe && probe.result === 'ok' && probe.probedAt && probe.probedAt > staleProbedAt,
           're-probed JAR must record a new timestamp for ' + site.key);
       }
+
+      fetchCalls = 0;
+      const recentSuccessAt = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
+      const reusedSuccess = await probeJarHealth(
+        emptyStore,
+        jarSites.slice(0, 1),
+        new Map([['jar-cache-0', {
+          key: 'jar-cache-0',
+          jarProbeResult: 'ok',
+          jarProbedAt: recentSuccessAt,
+          jarSpeedMs: 120,
+        }]]),
+      );
+      assert(fetchCalls === 0
+        && reusedSuccess.get('jar-cache-0')?.result === 'ok'
+        && reusedSuccess.get('jar-cache-0')?.probedAt === recentSuccessAt,
+      'successful JAR probes must remain reusable inside the six-hour success window');
+
+      fetchCalls = 0;
+      const staleSuccessAt = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+      const refreshedSuccess = await probeJarHealth(
+        emptyStore,
+        jarSites.slice(0, 1),
+        new Map([['jar-cache-0', {
+          key: 'jar-cache-0',
+          jarProbeResult: 'ok',
+          jarProbedAt: staleSuccessAt,
+          jarSpeedMs: 120,
+        }]]),
+      );
+      assert(fetchCalls === 1
+        && refreshedSuccess.get('jar-cache-0')?.result === 'ok'
+        && refreshedSuccess.get('jar-cache-0')?.probedAt > staleSuccessAt,
+      'successful JAR probes past the success window must be refreshed');
+
+      fetchCalls = 0;
+      const readyKey = 'ready-stale-failure';
+      const readySite = {
+        key: 'ready-stale-failure-site',
+        name: 'Ready stale failure',
+        type: 3,
+        api: 'csp_ReadyStaleFailure',
+        searchable: 1,
+        jar: '{{BASE_URL}}/jar/' + readyKey,
+      };
+      const readyStore = {
+        async get(key) {
+          if (key === 'jar_ready_index') {
+            return JSON.stringify({
+              version: 'ready-v1',
+              updatedAt: new Date().toISOString(),
+              keys: [readyKey],
+            });
+          }
+          if (key === 'jar:' + readyKey) return 'https://jar-cache.example/ready-stale-failure.jar';
+          return null;
+        },
+        async put() {},
+      };
+      const staleFailureAt = new Date(Date.now() - 31 * 60 * 1000).toISOString();
+      const readyRefresh = await probeJarHealth(
+        readyStore,
+        [readySite],
+        new Map([[readySite.key, {
+          key: readySite.key,
+          jarProbeResult: 'error',
+          jarProbedAt: staleFailureAt,
+          jarSpeedMs: null,
+        }]]),
+      );
+      const readyProbe = readyRefresh.get(readySite.key);
+      assert(fetchCalls === 1,
+        'an error older than 30 minutes must be re-probed even when its proxy JAR is ready');
+      assert(readyProbe && readyProbe.result === 'ok' && readyProbe.cached === true
+        && readyProbe.probedAt > staleFailureAt,
+      'a ready proxy JAR must replace the stale error with fresh probe metadata');
     } finally {
       global.fetch = originalFetch;
     }

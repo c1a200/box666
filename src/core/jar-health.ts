@@ -25,7 +25,8 @@ const JAR_PROBE_TIMEOUT_MS = 8000;
 const JAR_PROBE_MAX_BYTES = 8 * 1024 * 1024;
 const JAR_PROBE_CONCURRENCY = 3;
 const JAR_RESOLVE_CONCURRENCY = 8;
-const JAR_PROBE_CACHE_MS = 6 * 60 * 60 * 1000;
+const JAR_PROBE_SUCCESS_CACHE_MS = 6 * 60 * 60 * 1000;
+const JAR_PROBE_FAILURE_CACHE_MS = 30 * 60 * 1000;
 
 function remoteJarCandidate(raw: string | undefined): string | null {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -159,9 +160,13 @@ function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult
 
 function isReusableJarProbe(previous: JarProbeResult | null, now = Date.now()): boolean {
   if (!previous || !previous.probedAt) return false;
-  if (previous.result !== 'ok' && previous.result !== 'error' && previous.result !== 'timeout') return false;
+  let cacheMs: number;
+  if (previous.result === 'ok') cacheMs = JAR_PROBE_SUCCESS_CACHE_MS;
+  else if (previous.result === 'error' || previous.result === 'timeout') cacheMs = JAR_PROBE_FAILURE_CACHE_MS;
+  else return false;
   const probedAtMs = Date.parse(previous.probedAt);
-  return Number.isFinite(probedAtMs) && now - probedAtMs < JAR_PROBE_CACHE_MS;
+  const ageMs = now - probedAtMs;
+  return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < cacheMs;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -191,7 +196,8 @@ export function isRemoteJarSite(site: TVBoxSite, globalSpider?: string): boolean
 
 /**
  * 批量预检远程 JAR。返回以站点 key 为索引的结果。
- * - 已 ready 或近期任何预检结果（ok/error/timeout）直接复用；
+ * - ok 结果复用 6 小时，error/timeout 只复用 30 分钟；
+ * - 代理缓存已 ready 只作为元数据，不会让历史失败结果永久失效；
  * - 失败/超时记录为软降级，不把站点直接删除；
  * - 每个 JAR 最多下载 8MB，并发 3。
  */
@@ -216,10 +222,6 @@ export async function probeJarHealth(
     const key = getProxyJarKeyFromSpider(candidate) || candidateParsed.md5 || null;
     const cached = !!key && readyKeys.has(key);
     const previous = previousJarProbe(previousEntries.get(site.key));
-    if (previous && cached) {
-      resultMap.set(site.key, { ...previous, cached: true });
-      continue;
-    }
     if (previous && isReusableJarProbe(previous, now)) {
       resultMap.set(site.key, { ...previous, cached });
       continue;
@@ -241,10 +243,6 @@ export async function probeJarHealth(
     const parsed = parseSpiderString(raw);
     const key = item.key || parsed.md5 || null;
     const cached = !!key && readyKeys.has(key);
-    if (item.previous && cached) {
-      resultMap.set(item.site.key, { ...item.previous, cached: true });
-      continue;
-    }
     tasks.push({ site: item.site, url: parsed.url, key, raw, cached });
   }
 

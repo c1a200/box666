@@ -12,16 +12,32 @@ interface ResponseCacheEntry {
   body: string;
   etag: string;
   expiresAt: number;
+  staleUntil: number;
 }
 
 export interface CachedConfigResponse {
   body: string;
   etag: string;
+  stale: boolean;
+}
+
+export interface RevalidatedConfigResponse {
+  body: string;
+  etag: string;
+}
+
+export interface MemoryCachedStorageOptions {
+  responseTtlMs?: number;
+  responseStaleMs?: number;
+  now?: () => number;
 }
 
 // 最终配置响应独立于底层 KV 读缓存计 TTL。底层仍保持短缓存以尽快感知写入，
-// 已生成的配置响应可稳定复用 30 秒，并与 HTTP Cache-Control 对齐。
+// 已生成的配置响应在新鲜期后继续立即返回旧正文，并在后台合并刷新。
 export const RESPONSE_CACHE_TTL_MS = 30000;
+// 旧正文只用于后台刷新期间的兜底；30 分钟足以覆盖低频入口，也限制缓存跨实例
+// 失效时可能读到旧配置的最长时间。
+export const RESPONSE_CACHE_STALE_MS = 30 * 60 * 1000;
 const RESPONSE_CACHE_MAX_ENTRIES = 32;
 
 // 最终配置响应会读取这些键来生成或裁剪下发内容，写入后必须失效。
@@ -117,27 +133,43 @@ function configResponseAffectedByWrite(key: string): boolean {
   return true;
 }
 
-// CF 每次请求都会创建新的 MemoryCachedStorage，但同一 isolate 复用同一个
-// StorageCache。把最终配置响应挂在这个共享对象上，才能跨请求命中。
-const responseCaches = new WeakMap<StorageCache, Map<string, ResponseCacheEntry>>();
-
-function getResponseCache(cache: StorageCache): Map<string, ResponseCacheEntry> {
-  let responseCache = responseCaches.get(cache);
-  if (!responseCache) {
-    responseCache = new Map();
-    responseCaches.set(cache, responseCache);
-  }
-  return responseCache;
+interface ResponseRefreshState {
+  generation: number;
+  promise: Promise<boolean>;
 }
 
-function pruneResponseCache(responseCache: Map<string, ResponseCacheEntry>, now: number): void {
-  for (const [key, entry] of responseCache) {
-    if (entry.expiresAt <= now) responseCache.delete(key);
+interface ResponseCacheState {
+  entries: Map<string, ResponseCacheEntry>;
+  refreshes: Map<string, ResponseRefreshState>;
+  generation: number;
+}
+
+// CF 每次请求都会创建新的 MemoryCachedStorage，但同一 isolate 复用同一个
+// StorageCache。把最终配置响应和后台刷新任务挂在这个共享对象上，才能跨请求
+// 命中并对并发刷新去重。
+const responseCacheStates = new WeakMap<StorageCache, ResponseCacheState>();
+
+function getResponseCacheState(cache: StorageCache): ResponseCacheState {
+  let state = responseCacheStates.get(cache);
+  if (!state) {
+    state = {
+      entries: new Map(),
+      refreshes: new Map(),
+      generation: 0,
+    };
+    responseCacheStates.set(cache, state);
   }
-  while (responseCache.size > RESPONSE_CACHE_MAX_ENTRIES) {
-    const oldestKey = responseCache.keys().next().value;
+  return state;
+}
+
+function pruneResponseCache(entries: Map<string, ResponseCacheEntry>, now: number): void {
+  for (const [key, entry] of entries) {
+    if (entry.staleUntil <= now) entries.delete(key);
+  }
+  while (entries.size > RESPONSE_CACHE_MAX_ENTRIES) {
+    const oldestKey = entries.keys().next().value;
     if (oldestKey === undefined) break;
-    responseCache.delete(oldestKey);
+    entries.delete(oldestKey);
   }
 }
 
@@ -145,15 +177,26 @@ export class MemoryCachedStorage implements Storage {
   readonly localWriteBackfill: boolean;
   private delegate: Storage;
   private cache: StorageCache;
-  private responseCache: Map<string, ResponseCacheEntry>;
+  private responseState: ResponseCacheState;
   private ttlMs: number;
+  private responseTtlMs: number;
+  private responseStaleMs: number;
+  private responseNow: () => number;
 
-  constructor(delegate: Storage, ttlMs = 15000, cache: StorageCache = new Map()) {
+  constructor(
+    delegate: Storage,
+    ttlMs = 15000,
+    cache: StorageCache = new Map(),
+    options: MemoryCachedStorageOptions = {},
+  ) {
     this.delegate = delegate;
     this.localWriteBackfill = delegate.localWriteBackfill === true;
     this.ttlMs = ttlMs;
     this.cache = cache;
-    this.responseCache = getResponseCache(cache);
+    this.responseState = getResponseCacheState(cache);
+    this.responseTtlMs = options.responseTtlMs ?? RESPONSE_CACHE_TTL_MS;
+    this.responseStaleMs = options.responseStaleMs ?? RESPONSE_CACHE_STALE_MS;
+    this.responseNow = options.now ?? Date.now;
   }
 
   private pruneExpired(now: number): void {
@@ -211,36 +254,90 @@ export class MemoryCachedStorage implements Storage {
     if (forced) await forced.call(this.delegate, key, value);
     else await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
-    if (configResponseAffectedByWrite(key)) this.responseCache.clear();
+    if (configResponseAffectedByWrite(key)) this.invalidateResponseCache();
   }
 
   async put(key: string, value: string): Promise<void> {
     await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
-    if (configResponseAffectedByWrite(key)) this.responseCache.clear();
+    if (configResponseAffectedByWrite(key)) this.invalidateResponseCache();
   }
 
   getCachedResponse(key: string): CachedConfigResponse | null {
-    const entry = this.responseCache.get(key);
+    const entries = this.responseState.entries;
+    const entry = entries.get(key);
     if (!entry) return null;
-    const now = Date.now();
-    if (entry.expiresAt <= now) {
-      this.responseCache.delete(key);
+    const now = this.responseNow();
+    if (entry.staleUntil <= now) {
+      entries.delete(key);
       return null;
     }
     // LRU：命中后移到末尾，容量不足时优先淘汰最久未用的响应。
-    this.responseCache.delete(key);
-    this.responseCache.set(key, entry);
-    return { body: entry.body, etag: entry.etag };
+    entries.delete(key);
+    entries.set(key, entry);
+    return {
+      body: entry.body,
+      etag: entry.etag,
+      stale: entry.expiresAt <= now,
+    };
   }
 
   putCachedResponse(key: string, body: string, etag: string): void {
-    const now = Date.now();
-    this.responseCache.delete(key);
-    this.responseCache.set(key, { body, etag, expiresAt: now + RESPONSE_CACHE_TTL_MS });
-    if (this.responseCache.size > RESPONSE_CACHE_MAX_ENTRIES) {
-      pruneResponseCache(this.responseCache, now);
+    const now = this.responseNow();
+    const entries = this.responseState.entries;
+    const expiresAt = now + Math.max(0, this.responseTtlMs);
+    entries.delete(key);
+    entries.set(key, {
+      body,
+      etag,
+      expiresAt,
+      staleUntil: expiresAt + Math.max(0, this.responseStaleMs),
+    });
+    if (entries.size > RESPONSE_CACHE_MAX_ENTRIES) {
+      pruneResponseCache(entries, now);
     }
+  }
+
+  revalidateCachedResponse(
+    key: string,
+    loader: () => Promise<RevalidatedConfigResponse | null>,
+    onError?: (error: unknown) => void,
+  ): Promise<boolean> {
+    const state = this.responseState;
+    const existing = state.refreshes.get(key);
+    if (existing && existing.generation === state.generation) {
+      return existing.promise;
+    }
+
+    const generation = state.generation;
+    let promise!: Promise<boolean>;
+    promise = Promise.resolve()
+      .then(loader)
+      .then((payload) => {
+        if (!payload || state.generation !== generation) return false;
+        this.putCachedResponse(key, payload.body, payload.etag);
+        return true;
+      })
+      .catch((error: unknown) => {
+        try {
+          onError?.(error);
+        } catch {
+          // Background refresh logging must never affect response delivery.
+        }
+        return false;
+      })
+      .finally(() => {
+        const current = state.refreshes.get(key);
+        if (current?.promise === promise) state.refreshes.delete(key);
+      });
+    state.refreshes.set(key, { generation, promise });
+    return promise;
+  }
+
+  private invalidateResponseCache(): void {
+    this.responseState.generation++;
+    this.responseState.entries.clear();
+    this.responseState.refreshes.clear();
   }
 
   getDiagnostics(): Record<string, unknown> | Promise<Record<string, unknown>> {
@@ -250,6 +347,6 @@ export class MemoryCachedStorage implements Storage {
   // Helper to clear cache (e.g. after sync completion)
   clear(): void {
     this.cache.clear();
-    this.responseCache.clear();
+    this.invalidateResponseCache();
   }
 }

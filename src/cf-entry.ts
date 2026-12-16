@@ -358,7 +358,7 @@ export default {
     return serveConfigWithEdgeCache(
       request,
       ctx,
-      () => app.fetch(request, env, ctx),
+      (requestOverride = request) => app.fetch(requestOverride, env, ctx),
     );
   },
 

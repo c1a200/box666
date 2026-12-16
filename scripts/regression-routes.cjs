@@ -48,33 +48,42 @@ class TrackingBatchStorage extends MemoryStorage {
     this.batches = 0;
     this.maxPending = 0;
     this.readKeys = [];
+    this.getDelayMs = 5;
   }
   async get(key) {
     if (this.pending === 0) this.batches++;
     this.pending++;
     this.maxPending = Math.max(this.maxPending, this.pending);
     this.readKeys.push(key);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, this.getDelayMs));
     this.pending--;
     return super.get(key);
   }
 }
 
 class InstrumentedCachedStorage extends MemoryCachedStorage {
-  constructor(seed = {}) {
-    super(new TrackingBatchStorage(seed), 15000);
+  constructor(seed = {}, responseOptions = {}) {
+    super(new TrackingBatchStorage(seed), 15000, new Map(), responseOptions);
     this.accessedKeys = [];
+    this.lastRefreshPromise = null;
+    this.refreshPromises = [];
     InstrumentedCachedStorage.last = this;
   }
   async get(key) {
     this.accessedKeys.push(key);
     return super.get(key);
   }
+  revalidateCachedResponse(key, loader, onError) {
+    const promise = super.revalidateCachedResponse(key, loader, onError);
+    this.lastRefreshPromise = promise;
+    this.refreshPromises.push(promise);
+    return promise;
+  }
 }
 
 class FaultyCachedStorage extends InstrumentedCachedStorage {
-  constructor(seed = {}) {
-    super(seed);
+  constructor(seed = {}, responseOptions = {}) {
+    super(seed, responseOptions);
     this.failuresRemaining = 0;
   }
   async get(key) {
@@ -248,7 +257,7 @@ function makeApp(overrides = {}) {
           Object.entries(overrides.liveTextByKey).map(([key, text]) => [`live_txt:${key}`, text])
         )
       : {}),
-  });
+  }, overrides.storageOptions);
   const config = {
     adminToken: 'test-token',
     workerBaseUrl: 'https://box.example',
@@ -282,7 +291,8 @@ async function readSites(response) {
     const sites = await readSites(await app.request('https://box.example/'));
     assert(sites.length >= 2, 'root link should receive enabled startup sites when requireAuth is false');
     const keys = sites.map((site) => site.key);
-    assert(keys.includes('source-client-fallback'), 'root link should include all client-runtime fallback sources');
+    assert(!keys.includes('source-client-fallback'), 'root link must not proactively send unpinned remote type3 fallback sources');
+    assert(keys.includes('source-plugin'), 'root link must keep non-searchable local plugins');
     assert(keys.includes('source-timeout'), 'root link must retain timeout sources as low-priority fallback candidates');
     assert(keys.indexOf('source-excellent') < keys.indexOf('source-good'), 'root link must preserve the quality-pool order');
     assert(keys.indexOf('source-good') < keys.indexOf('source-timeout'), 'healthy sources must rank before timeout fallback sources');
@@ -396,6 +406,169 @@ async function readSites(response) {
 
     assert(first.headers.get('content-disposition') === null,
       'root response must not inherit the attachment header from /index.json');
+  }
+
+  {
+    let now = 1000000;
+    const tracked = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'stale cache setup root request must return 200');
+    const firstBody = await first.text();
+    const firstEtag = first.headers.get('etag');
+    assert(JSON.parse(firstBody).sites.some((site) => site.key === 'source-good'),
+      'stale cache setup body must include source-good');
+
+    // 模拟另一个实例直接更新底层 KV；不要走 MemoryCachedStorage.put()，否则
+    // 响应缓存会按设计立即失效，无法验证 stale-while-revalidate 路径。
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('search_quota');
+    now += 1500;
+    cached.delegate.getDelayMs = 100;
+
+    const [staleA, staleB] = await Promise.all([
+      tracked.app.request('https://box.example/'),
+      tracked.app.request('https://box.example/'),
+    ]);
+    assert(staleA.status === 200 && staleB.status === 200,
+      'expired config responses within the stale window must still return 200');
+    assert(await staleA.text() === firstBody && await staleB.text() === firstBody,
+      'stale config responses must return the previous body immediately');
+    assert(cached.refreshPromises.length === 2,
+      'each stale request must check whether a background refresh is active');
+    assert(cached.refreshPromises[0] === cached.refreshPromises[1],
+      'concurrent stale requests must share one background refresh promise');
+
+    const staleNotModified = await tracked.app.request('https://box.example/', {
+      headers: { 'If-None-Match': firstEtag },
+    });
+    assert(staleNotModified.status === 304 && await staleNotModified.text() === '',
+      'conditional stale response must still return 304 with an empty body');
+    assert(cached.refreshPromises.length === 3
+      && cached.refreshPromises[2] === cached.refreshPromises[0],
+    'a conditional stale request must reuse the in-flight refresh');
+
+    assert(await cached.refreshPromises[0] === true,
+      'background refresh must report success');
+    cached.delegate.getDelayMs = 5;
+    const refreshed = await tracked.app.request('https://box.example/');
+    const refreshedBody = await refreshed.text();
+    const refreshedEtag = refreshed.headers.get('etag');
+    assert(refreshed.status === 200 && !JSON.parse(refreshedBody).sites.some((site) => site.key === 'source-good'),
+      'post-refresh response must use the newly built config body');
+    assert(refreshedEtag && refreshedEtag !== firstEtag,
+      'post-refresh response must expose the new config ETag');
+    assert(cached.refreshPromises.length === 3,
+      'a fresh cached response must not schedule another refresh');
+  }
+
+  {
+    let now = 2000000;
+    const faulty = makeApp({
+      storageClass: FaultyCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = FaultyCachedStorage.last;
+    const first = await faulty.app.request('https://box.example/');
+    assert(first.status === 200, 'failed-refresh setup root request must return 200');
+    const firstBody = await first.text();
+
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('search_quota');
+    cached.cache.delete('merged_config');
+    now += 1500;
+    // 预取阶段会吞掉一次瞬态读错误，正式加载时再失败才会终止后台刷新。
+    cached.failuresRemaining = 2;
+
+    const failedStale = await faulty.app.request('https://box.example/');
+    assert(failedStale.status === 200 && await failedStale.text() === firstBody,
+      'a failed background refresh must still return the previous body');
+    const failedRefresh = cached.lastRefreshPromise;
+    assert(await failedRefresh === false,
+      'a transient background refresh failure must resolve as unsuccessful');
+    assert(cached.refreshPromises.length === 1,
+      'failed refresh must still enter the singleflight path');
+
+    const retryingStale = await faulty.app.request('https://box.example/');
+    assert(retryingStale.status === 200 && await retryingStale.text() === firstBody,
+      'a failed refresh must retain the stale entry for subsequent requests');
+    assert(cached.lastRefreshPromise !== failedRefresh,
+      'a later stale request must retry after the previous refresh failed');
+    assert(await cached.lastRefreshPromise === true,
+      'the retried background refresh must succeed');
+
+    const afterRetry = await faulty.app.request('https://box.example/');
+    const afterRetryBody = await afterRetry.json();
+    assert(afterRetry.status === 200
+      && !afterRetryBody.sites.some((site) => site.key === 'source-good'),
+    'a successful retry must replace the retained stale config');
+  }
+
+  {
+    let now = 3000000;
+    const expired = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await expired.app.request('https://box.example/');
+    assert(first.status === 200, 'expired-cache setup root request must return 200');
+    const firstEtag = first.headers.get('etag');
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('search_quota');
+    now += 6001;
+
+    const afterExpiry = await expired.app.request('https://box.example/', {
+      headers: { 'If-None-Match': firstEtag },
+    });
+    const afterExpiryBody = await afterExpiry.json();
+    assert(afterExpiry.status === 200
+      && !afterExpiryBody.sites.some((site) => site.key === 'source-good'),
+    'responses past the stale window must synchronously rebuild instead of returning old data');
+    assert(afterExpiry.headers.get('etag') !== firstEtag,
+      'synchronous rebuild after stale expiry must expose a new ETag');
+    assert(cached.refreshPromises.length === 0,
+      'expired response cache entries must not use background revalidation');
+  }
+
+  {
+    let now = 4000000;
+    const invalidated = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await invalidated.app.request('https://box.example/');
+    assert(first.status === 200, 'write-invalidation setup root request must return 200');
+    now += 1500;
+
+    await cached.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    const afterWrite = await invalidated.app.request('https://box.example/');
+    const afterWriteBody = await afterWrite.json();
+    assert(afterWrite.status === 200
+      && !afterWriteBody.sites.some((site) => site.key === 'source-good'),
+    'a config dependency write during the stale window must invalidate old responses immediately');
+    assert(cached.refreshPromises.length === 0,
+      'a dependency write must not leave a stale background-refresh race');
   }
 
   {
@@ -1048,10 +1221,10 @@ async function readSites(response) {
     const keptRemoteType3 = leanSites
       .filter((site) => site.key.startsWith('lean-type3-'))
       .map((site) => site.key);
-    assert(keptRemoteType3.join(',') === 'lean-type3-05,lean-type3-20,lean-type3-21',
-      'lean startup must keep a small remote type3 budget and prefer jarProbeResult=ok sources; got ' + keptRemoteType3.join(','));
-    assert(!leanKeys.has('lean-type3-00'), 'lean startup must drop unprobed remote type3 sources once the probe-passing budget is full');
-    assert(!leanKeys.has('lean-type3-22'), 'lean startup must cap the remote type3 budget even for jar-probe-passing sources');
+    assert(keptRemoteType3.length === 0,
+      'lean startup must not proactively send unpinned remote type3 sources; got ' + keptRemoteType3.join(','));
+    assert(!leanKeys.has('lean-type3-00') && !leanKeys.has('lean-type3-20') && !leanKeys.has('lean-type3-21'),
+      'lean startup must drop remote type3 sources even when their JAR probe passed');
     assert(leanKeys.has('lean-pinned-type3'), 'lean startup must keep pinned type3 sources');
     assert(!leanKeys.has('lean-nonquick-type3'), 'lean startup must remove unpinned non-quick type3 sources');
     assert(leanKeys.has('lean-local-plugin'), 'lean startup must keep non-searchable local functional plugins');
@@ -1075,8 +1248,8 @@ async function readSites(response) {
     const leanAuthSites = await readSites(await lean.app.request('https://box.example/auth/code-a/'));
     assert(!leanAuthSites.some((site) => site.key === 'lean-type3-22'),
       'authenticated root config must apply the same lean type3 trimming');
-    assert(leanAuthSites.some((site) => site.key === 'lean-type3-05'),
-      'authenticated root config must keep jar-probe-passing type3 sources inside the budget');
+    assert(!leanAuthSites.some((site) => site.key === 'lean-type3-05'),
+      'authenticated root config must not proactively send unpinned remote type3 sources');
 
     const snapshotRecovery = makeApp({
       mergedConfig: { sites: [quickType3Sites[0]], spider: leanConfig.spider },
@@ -1085,10 +1258,10 @@ async function readSites(response) {
       quota: leanQuota,
     });
     const recoveredSites = await readSites(await snapshotRecovery.app.request('https://box.example/'));
-    assert(recoveredSites.some((site) => site.key === 'lean-type3-05'),
-      'full snapshot may restore eligible sources before startup trimming');
+    assert(!recoveredSites.some((site) => site.key === 'lean-type3-05'),
+      'lean startup must omit unpinned remote type3 sources after snapshot recovery');
     assert(!recoveredSites.some((site) => site.key === 'lean-type3-00'),
-      'lean startup must apply the same remote type3 budget after snapshot recovery');
+      'lean startup must apply the same remote type3 policy after snapshot recovery');
     assert(!recoveredSites.some((site) => site.key === 'lean-type3-33'),
       'full snapshot must not re-expand root config after lean trimming');
     const fullSites = await readSites(await snapshotRecovery.app.request('https://box.example/config-full.json'));
@@ -1214,8 +1387,8 @@ async function readSites(response) {
     const keptSharedQuick = sharedSites
       .filter((site) => site.key.startsWith('shared-quick-'))
       .map((site) => site.key);
-    assert(keptSharedQuick.join(',') === 'shared-quick-0,shared-quick-1,shared-quick-2',
-      'sites inheriting a remote global spider must share the remote type3 startup budget; got ' + keptSharedQuick.join(','));
+    assert(keptSharedQuick.length === 0,
+      'sites inheriting a remote global spider must not be proactively sent in lean startup; got ' + keptSharedQuick.join(','));
     assert(!sharedKeys.has('shared-nonquick'), 'lean startup must drop unpinned non-quick sites that inherit a remote global spider');
     assert(!sharedKeys.has('shared-plugin'), 'lean startup must drop non-searchable sites that inherit a remote global spider');
     assert(sharedKeys.has('shared-pinned'), 'pinned sites inheriting a remote global spider must be kept');
@@ -1262,7 +1435,11 @@ async function readSites(response) {
     const sites = await readSites(await app.request('https://box.example/auth/expired-pool/'));
     const searchable = sites.filter((site) => site.searchable === 1);
     assert(searchable.length >= 3, 'expired quality pool must keep the complete deduplicated searchable fallback');
-    assert(searchable.some((site) => site.type === 3), 'expired quality pool fallback must retain client-executed JAR sources');
+    assert(!searchable.some((site) => site.key === 'source-client-fallback'),
+      'lean startup must omit remote type3 fallback while the expired quality pool recovers');
+    const fullSites = await readSites(await app.request('https://box.example/auth/expired-pool/config-full.json'));
+    assert(fullSites.some((site) => site.key === 'source-client-fallback'),
+      'expired quality pool fallback must retain client-executed JAR sources in the full config');
   }
 
   {
@@ -1710,7 +1887,11 @@ async function readSites(response) {
 
     const b = await readSites(await app.request('https://box.example/auth/code-b/'));
     assert(b.some((site) => site.key === 'source-plugin'), 'code-b should retain non-searchable type 3 plugins');
-    assert(b.some((site) => site.key === 'source-client-fallback'), 'code-b should retain searchable client-runtime sources');
+    assert(!b.some((site) => site.key === 'source-client-fallback'),
+      'code-b lean startup should omit unpinned remote type3 sources');
+    const bFull = await readSites(await app.request('https://box.example/auth/code-b/config-full.json'));
+    assert(bFull.some((site) => site.key === 'source-client-fallback'),
+      'code-b full config should retain searchable client-runtime sources');
   }
 
   {
@@ -1771,13 +1952,12 @@ async function readSites(response) {
     const allDefaultFallbacks = defaultSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
     const fullConfigSites = await readSites(await defaultApp.request('https://box.example/config-full.json'));
     const fullConfigFallbacks = fullConfigSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
-    assert(allDefaultFallbacks.length === 3,
-      'default root must apply the remote type3 startup budget to JAR sources inheriting the global spider: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    assert(allDefaultFallbacks.length === 0,
+      'default root must not proactively send unpinned remote type3 sources: ' + allDefaultFallbacks.map((site) => site.key).join(','));
     assert(fullConfigFallbacks.length === 7,
       '/config-full.json must retain every untestable searchable JAR without an implicit cap: ' + fullConfigFallbacks.map((site) => site.key).join(','));
-    assert(defaultSites.findIndex((site) => site.key === 'source-excellent')
-      < defaultSites.findIndex((site) => site.key === defaultFallbacks[0].key),
-    'server-verified sources must precede client-runtime fallbacks');
+    assert(defaultSites.some((site) => site.key === 'source-excellent'),
+      'default root must still serve server-verified search sources');
 
     const explicitZero = {
       requireAuth: false,
@@ -1845,7 +2025,10 @@ async function readSites(response) {
     const { app } = makeApp({ distribution: searchModeDistribution });
     const searchable = await readSites(await app.request('https://box.example/auth/search-only/'));
     const keys = searchable.map((site) => site.key).sort().join(',');
-    assert(keys === 'source-client-fallback,source-custom-type,source-excellent,source-good,source-timeout,source-xml-good', 'search mode should include every eligible searchable site, including recoverable timeout fallbacks; got ' + keys);
+    assert(keys === 'source-custom-type,source-excellent,source-good,source-timeout,source-xml-good', 'lean search mode should include every eligible ordinary searchable site, including recoverable timeout fallbacks, while omitting remote type3 sources; got ' + keys);
+    const searchableFull = await readSites(await app.request('https://box.example/auth/search-only/config-full.json'));
+    assert(searchableFull.some((site) => site.key === 'source-client-fallback'),
+      'full search mode must retain searchable client-runtime sources');
   }
 
   {

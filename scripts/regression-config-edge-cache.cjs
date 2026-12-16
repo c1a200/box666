@@ -276,6 +276,78 @@ async function flush(context) {
     const context = createContext();
     let now = 1000;
     let calls = 0;
+    const seenRequests = [];
+    const compute = async (requestOverride) => {
+      calls++;
+      assert(requestOverride instanceof Request, 'config compute must receive a Request');
+      seenRequests.push(requestOverride);
+      return new Response('cacheable-body-' + calls, {
+        status: 200,
+        headers: {
+          ETag: '"etag-' + calls + '"',
+          'Cache-Control': 'public, max-age=30, stale-while-revalidate=1800',
+        },
+      });
+    };
+
+    await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json?initial=1'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    await flush(context);
+    now += 30000;
+
+    const conditionalStale = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json?client=1', {
+        headers: {
+          'If-None-Match': '"etag-1"',
+          'If-Modified-Since': 'Wed, 21 Oct 2015 07:28:00 GMT',
+          Range: 'bytes=0-12',
+        },
+      }),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(conditionalStale.status === 304 && await conditionalStale.text() === '',
+      'matching conditional stale requests must still return 304 immediately');
+    await flush(context);
+    assert(calls === 2, 'conditional stale requests must still refresh the edge cache in background');
+    const refreshRequest = seenRequests[1];
+    assert(refreshRequest.method === 'GET' && refreshRequest.url === 'https://box.example/config-full.json',
+      'background refresh must use a clean canonical GET request');
+    for (const header of [
+      'if-none-match',
+      'if-modified-since',
+      'if-match',
+      'if-unmodified-since',
+      'range',
+      'if-range',
+    ]) {
+      assert(refreshRequest.headers.get(header) === null,
+        'background refresh must strip ' + header);
+    }
+
+    const refreshed = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now + 100 },
+    );
+    assert(refreshed.status === 200
+      && await refreshed.text() === 'cacheable-body-2'
+      && refreshed.headers.get('etag') === '"etag-2"',
+    'unconditional background refresh must replace an expired cache entry');
+    assert(calls === 2, 'refreshed conditional cache entry must become a fresh cache hit');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
     const compute = async () => {
       calls++;
       return new Response('expired-body-' + calls, {

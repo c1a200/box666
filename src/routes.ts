@@ -1,7 +1,7 @@
 // Hono 统一路由层
 
 import { Hono } from 'hono';
-import { MemoryCachedStorage } from './storage/cached';
+import { MemoryCachedStorage, type RevalidatedConfigResponse } from './storage/cached';
 export { MemoryCachedStorage };
 import type { Storage } from './storage/interface';
 import type { AppConfig, MacCMSSourceEntry, LiveSourceEntry, NameTransformConfig, EdgeProxyConfig, SearchQualityRunMode, SearchQualitySnapshot } from './core/types';
@@ -1092,7 +1092,7 @@ export function createApp(deps: AppDeps): Hono {
    * - 非远程 type3 的可搜索源只保留质量顺序前 maxStartupQuickSearch 个，
    *   其余从根配置移除；原始 quickSearch=0 的普通可搜索源也不下发；
    * - 置顶源始终保留；
-   * - 依赖远程 JAR/扩展的 type3 源使用独立的小额启动预算（默认 3），
+   * - 依赖远程 JAR/扩展的 type3 源默认不下发，置顶源除外，
    *   预算内优先保留 jarProbeResult=ok 的源；
    * - 不依赖远程扩展的本地功能性 type3 源保留；
    * - 不可搜索且依赖远程扩展的 type3 源移除；
@@ -1336,6 +1336,92 @@ export function createApp(deps: AppDeps): Hono {
     });
   }
 
+  function scheduleBackgroundTask(c: any, task: Promise<unknown>): void {
+    let hasContext = false;
+    try {
+      if (c.executionCtx) hasContext = true;
+    } catch {
+      // Hono throws when executionCtx is accessed outside the Worker runtime.
+    }
+    if (hasContext) c.executionCtx.waitUntil(task);
+    else void task;
+  }
+
+  async function buildStartupConfigPayload(
+    ctx: ClientAuthContext,
+  ): Promise<RevalidatedConfigResponse | null> {
+    const liveMode = await loadLiveOutputMode();
+    await prefetchRootConfigStorage(liveMode, true);
+    const state = await loadConfigRequestState(true, liveMode);
+    if (!state.mergedConfigRaw) return null;
+
+    let body: string;
+    if (!state.mergedConfig) {
+      body = applyClientPresentationToRawBody(state.mergedConfigRaw, ctx);
+    } else {
+      const distributed = await applySourceDistribution(state.mergedConfig, ctx, state);
+      const startup = await buildStartupConfig(distributed, ctx.authCode, state);
+      body = applyClientPresentationToConfig(startup, ctx);
+    }
+    return { body, etag: await configEtag(body) };
+  }
+
+  function fullConfigStageError(stage: string, error: unknown): Error {
+    const message = error instanceof Error ? error.message : String(error);
+    const wrapped = new Error(message) as Error & { configStage?: string };
+    wrapped.configStage = stage;
+    return wrapped;
+  }
+
+  function fullConfigErrorStage(error: unknown, fallback: string): string {
+    const stage = error && typeof error === 'object'
+      ? (error as { configStage?: unknown }).configStage
+      : undefined;
+    return typeof stage === 'string' && stage ? stage : fallback;
+  }
+
+  async function buildFullConfigPayload(
+    ctx: ClientAuthContext,
+  ): Promise<RevalidatedConfigResponse | null> {
+    let stage = 'prefetch-full-config';
+    try {
+      const liveMode = await loadLiveOutputMode();
+      await prefetchRootConfigStorage(liveMode, false);
+
+      stage = 'load-full-config';
+      const state = await loadConfigRequestState(false, liveMode);
+      // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
+      // 供管理端显示屏蔽源，包含不在最终来源边界内的站点，不能优先返回。
+      const raw = state.mergedConfigRaw || state.mergedConfigFullRaw;
+      if (!raw) return null;
+      const parsed = state.mergedConfigRaw ? state.mergedConfig : state.mergedConfigFull;
+      let body: string;
+      if (!parsed) {
+        body = applyClientPresentationToRawBody(raw, ctx);
+      } else {
+        stage = 'quality-filter';
+        let next = filterExcludedQualitySites(parsed, state);
+        stage = 'live-output-mode';
+        next = await applyLiveOutputMode(next, {
+          attachLives: await shouldAttachLives(
+            state.liveDistribution,
+            ctx.authCode,
+            state.liveAttachOverrides,
+          ),
+          distribution: state.liveDistribution,
+          mode: state.liveMode,
+        });
+        stage = 'source-distribution';
+        next = await applySourceDistribution(next, ctx, state);
+        stage = 'serialize-response';
+        body = applyClientPresentationToConfig(next, ctx);
+      }
+      return { body, etag: await configEtag(body) };
+    } catch (error: unknown) {
+      throw fullConfigStageError(stage, error);
+    }
+  }
+
   // ─── 主配置 ────────────────────────────────────────────
   async function respondStartupConfig(c: any, filename?: string): Promise<Response> {
     await prefetchClientContextStorage();
@@ -1359,6 +1445,16 @@ export function createApp(deps: AppDeps): Hono {
     const cacheKey = configResponseCacheKey('startup', ctx.rootBaseUrl, ctx.authPrefix);
     const cachedResponse = storage.getCachedResponse(cacheKey);
     if (cachedResponse !== null) {
+      if (cachedResponse.stale) {
+        const refreshTask = storage.revalidateCachedResponse(
+          cacheKey,
+          () => buildStartupConfigPayload(ctx),
+          (error) => logger.warnFields('routes', 'startup-config-background-refresh-failed', {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        scheduleBackgroundTask(c, refreshTask);
+      }
       return configBody(
         cachedResponse.body,
         headers,
@@ -1367,11 +1463,8 @@ export function createApp(deps: AppDeps): Hono {
       );
     }
 
-    const liveMode = await loadLiveOutputMode();
-    await prefetchRootConfigStorage(liveMode, true);
-    const state = await loadConfigRequestState(true, liveMode);
-
-    if (!state.mergedConfigRaw) {
+    const payload = await buildStartupConfigPayload(ctx);
+    if (!payload) {
       return c.json(
         {
           error: filename
@@ -1382,18 +1475,8 @@ export function createApp(deps: AppDeps): Hono {
       );
     }
 
-    let body: string;
-    if (!state.mergedConfig) {
-      body = applyClientPresentationToRawBody(state.mergedConfigRaw, ctx);
-    } else {
-      const distributed = await applySourceDistribution(state.mergedConfig, ctx, state);
-      const startup = await buildStartupConfig(distributed, ctx.authCode, state);
-      body = applyClientPresentationToConfig(startup, ctx);
-    }
-
-    const etag = await configEtag(body);
-    storage.putCachedResponse(cacheKey, body, etag);
-    return configBody(body, headers, c.req.header('If-None-Match'), etag);
+    storage.putCachedResponse(cacheKey, payload.body, payload.etag);
+    return configBody(payload.body, headers, c.req.header('If-None-Match'), payload.etag);
   }
   const handleRootConfig = (c: any) => respondStartupConfig(c);
   app.get('/', handleRootConfig);
@@ -1556,6 +1639,17 @@ export function createApp(deps: AppDeps): Hono {
       const cacheKey = configResponseCacheKey('full', ctx.rootBaseUrl, ctx.authPrefix);
       const cachedResponse = storage.getCachedResponse(cacheKey);
       if (cachedResponse !== null) {
+        if (cachedResponse.stale) {
+          const refreshTask = storage.revalidateCachedResponse(
+            cacheKey,
+            () => buildFullConfigPayload(ctx),
+            (error) => logger.errorFields('routes', 'full-config-background-refresh-failed', {
+              stage: fullConfigErrorStage(error, 'background-refresh'),
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          );
+          scheduleBackgroundTask(c, refreshTask);
+        }
         return configBody(
           cachedResponse.body,
           headers,
@@ -1564,46 +1658,19 @@ export function createApp(deps: AppDeps): Hono {
         );
       }
 
-      stage = 'prefetch-full-config';
-      const liveMode = await loadLiveOutputMode();
-      await prefetchRootConfigStorage(liveMode, false);
-
-      stage = 'load-full-config';
-      const state = await loadConfigRequestState(false, liveMode);
-      // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
-      // 供管理端显示屏蔽源，包含不在最终来源边界内的站点，不能优先返回。
-      const raw = state.mergedConfigRaw || state.mergedConfigFullRaw;
-      if (!raw) {
+      stage = 'build-full-config';
+      const payload = await buildFullConfigPayload(ctx);
+      if (!payload) {
         return c.json({ error: 'No config available yet.' }, 503);
       }
-      const parsed = state.mergedConfigRaw ? state.mergedConfig : state.mergedConfigFull;
-      let body: string;
-      if (!parsed) {
-        body = applyClientPresentationToRawBody(raw, ctx);
-      } else {
-        stage = 'quality-filter';
-        let next = filterExcludedQualitySites(parsed, state);
-        stage = 'live-output-mode';
-        next = await applyLiveOutputMode(next, {
-          attachLives: await shouldAttachLives(
-            state.liveDistribution,
-            ctx.authCode,
-            state.liveAttachOverrides,
-          ),
-          distribution: state.liveDistribution,
-          mode: state.liveMode,
-        });
-        stage = 'source-distribution';
-        next = await applySourceDistribution(next, ctx, state);
-        stage = 'serialize-response';
-        body = applyClientPresentationToConfig(next, ctx);
-      }
-      const etag = await configEtag(body);
-      storage.putCachedResponse(cacheKey, body, etag);
-      return configBody(body, headers, c.req.header('If-None-Match'), etag);
+      storage.putCachedResponse(cacheKey, payload.body, payload.etag);
+      return configBody(payload.body, headers, c.req.header('If-None-Match'), payload.etag);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      logger.errorFields('routes', 'config-full-failed', { stage, message });
+      logger.errorFields('routes', 'config-full-failed', {
+        stage: fullConfigErrorStage(error, stage),
+        message,
+      });
       return c.json({ error: 'Full config processing failed.', code: 'config_full_failed' }, 500);
     }
   };

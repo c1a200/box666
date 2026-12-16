@@ -1,5 +1,7 @@
 const CONFIG_EDGE_CACHE_TTL_MS = 30000;
-const CONFIG_EDGE_STALE_TTL_MS = 5 * 60 * 1000;
+// 空闲超过新鲜期后仍先返回旧正文并后台刷新，避免低访问频率下每次下载都冷启动。
+// 旧正文保留 30 分钟，限制跨实例缓存失效时可能读到旧配置的时间。
+const CONFIG_EDGE_STALE_TTL_MS = 30 * 60 * 1000;
 const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
 const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';
 const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json))?\/?)$/;
@@ -21,6 +23,8 @@ export interface ConfigEdgeCacheOptions {
   now?: () => number;
 }
 
+type ConfigCompute = (request?: Request) => Response | Promise<Response>;
+
 export function isConfigEdgeCacheableRequest(request: Request): boolean {
   if (request.method !== 'GET') return false;
   try {
@@ -35,6 +39,24 @@ export function configEdgeCacheUrl(request: Request): string {
   url.search = '';
   url.hash = '';
   return url.toString();
+}
+
+function backgroundRefreshRequest(request: Request): Request {
+  const headers = new Headers(request.headers);
+  for (const name of [
+    'if-match',
+    'if-none-match',
+    'if-modified-since',
+    'if-unmodified-since',
+    'range',
+    'if-range',
+  ]) {
+    headers.delete(name);
+  }
+  return new Request(configEdgeCacheUrl(request), {
+    method: 'GET',
+    headers,
+  });
 }
 
 function matchesIfNoneMatch(header: string | null, etag: string): boolean {
@@ -124,7 +146,8 @@ function waitUntil(executionCtx: EdgeCacheExecutionContext, task: Promise<void>)
 function refreshCacheInBackground(
   cache: EdgeResponseCache,
   cacheRequest: Request,
-  compute: () => Response | Promise<Response>,
+  compute: ConfigCompute,
+  refreshRequest: Request,
   executionCtx: EdgeCacheExecutionContext,
   now: () => number,
   ttlMs: number,
@@ -136,7 +159,7 @@ function refreshCacheInBackground(
 
   let task!: Promise<void>;
   task = (async () => {
-    const response = await compute();
+    const response = await compute(refreshRequest);
     if (response.status !== 200) {
       try {
         await response.body?.cancel();
@@ -159,13 +182,13 @@ function refreshCacheInBackground(
 export async function serveConfigWithEdgeCache(
   request: Request,
   executionCtx: EdgeCacheExecutionContext,
-  compute: () => Response | Promise<Response>,
+  compute: ConfigCompute,
   options: ConfigEdgeCacheOptions = {},
 ): Promise<Response> {
-  if (!isConfigEdgeCacheableRequest(request)) return compute();
+  if (!isConfigEdgeCacheableRequest(request)) return compute(request);
 
   const cache = options.cache === undefined ? defaultEdgeCache() : options.cache;
-  if (!cache) return compute();
+  if (!cache) return compute(request);
 
   const now = options.now || Date.now;
   const ttlMs = options.ttlMs ?? CONFIG_EDGE_CACHE_TTL_MS;
@@ -185,6 +208,7 @@ export async function serveConfigWithEdgeCache(
           cache,
           cacheRequest,
           compute,
+          backgroundRefreshRequest(request),
           executionCtx,
           now,
           ttlMs,
@@ -198,7 +222,7 @@ export async function serveConfigWithEdgeCache(
     // Cache API failures must never block config delivery.
   }
 
-  const response = await compute();
+  const response = await compute(request);
   if (response.status !== 200) return response;
 
   const cacheable = cacheableResponse(response, now(), ttlMs, staleMs);

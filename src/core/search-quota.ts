@@ -60,9 +60,9 @@ function defaultParseLimit(): number {
 /**
  * 轻量启动根配置中保留的远程 JAR/扩展 type=3 可搜索源数量上限。
  * 这些源会在 TVBox 启动阶段触发远程插件下载/初始化，是启动慢的主要来源。
- * 置顶源不占用该预算；预算内优先保留 JAR 元数据预检通过的源。
+ * 默认不主动下发；置顶源不受该预算限制，完整集合仍由 /config-full.json 提供。
  */
-export const DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT = 3;
+export const DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT = 0;
 
 function createDefaultSearchQuota(): SearchQuotaConfig {
   return {
