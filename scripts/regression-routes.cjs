@@ -315,24 +315,64 @@ async function readSites(response) {
     const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
     const first = await tracked.app.request('https://box.example/');
     assert(first.status === 200, 'first root config request should return 200');
+    assert(first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      'root config must expose a short shared cache policy');
+    const firstEtag = first.headers.get('etag');
+    assert(typeof firstEtag === 'string' && /^"[0-9a-f]{32}"$/.test(firstEtag),
+      'root config must expose a stable SHA-256 ETag; got ' + firstEtag);
     const firstBody = await first.text();
     const cached = InstrumentedCachedStorage.last;
     cached.accessedKeys = [];
     const second = await tracked.app.request('https://box.example/');
     assert(second.status === 200 && await second.text() === firstBody,
       'second root config request must return the same cached response');
+    assert(second.headers.get('etag') === firstEtag,
+      'cached root response must keep the same ETag');
     const skippedKeys = ['merged_config', 'merged_config_full', 'search_quota', 'blacklist', 'search_quality_pool'];
     assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
       'response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
 
+    cached.accessedKeys = [];
+    const notModified = await tracked.app.request('https://box.example/', {
+      headers: { 'If-None-Match': firstEtag },
+    });
+    assert(notModified.status === 304, 'conditional root config request must return 304');
+    assert(await notModified.text() === '', '304 root config response must have an empty body');
+    assert(notModified.headers.get('etag') === firstEtag,
+      '304 root response must keep its ETag');
+    assert(notModified.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      '304 root response must keep its cache policy');
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      '304 response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
+
     const index = await tracked.app.request('https://box.example/index.json');
     assert(index.status === 200 && await index.text() === firstBody,
       '/index.json must share the same startup body as /');
+    assert(index.headers.get('etag') === firstEtag,
+      '/index.json must use the same ETag as the root startup body');
+    assert(index.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      '/index.json must expose the same short shared cache policy');
     assert(index.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
       '/index.json must keep its download header on cached responses');
+    const indexNotModified = await tracked.app.request('https://box.example/index.json', {
+      headers: { 'If-None-Match': 'W/' + firstEtag },
+    });
+    assert(indexNotModified.status === 304,
+      '/index.json must support weak ETag revalidation with 304');
+    assert(await indexNotModified.text() === '',
+      '304 /index.json response must have an empty body');
+    assert(indexNotModified.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
+      '304 /index.json response must keep its download header');
 
     const full = await tracked.app.request('https://box.example/config-full.json');
     assert(full.status === 200, 'full config request should return 200');
+    assert(full.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      'full config must expose a short shared cache policy');
+    const fullEtag = full.headers.get('etag');
+    assert(typeof fullEtag === 'string' && /^"[0-9a-f]{32}"$/.test(fullEtag),
+      'full config must expose a stable SHA-256 ETag; got ' + fullEtag);
+    assert(full.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
+      'full config must keep its download header');
     const fullBody = await full.text();
     assert(fullBody !== firstBody, 'full config must not collide with the startup response cache');
     cached.accessedKeys = [];
@@ -341,6 +381,18 @@ async function readSites(response) {
       'second full config request must return the cached full response');
     assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
       'full response cache hit must skip config state reads; accessed=' + cached.accessedKeys.join(','));
+    cached.accessedKeys = [];
+    const fullNotModified = await tracked.app.request('https://box.example/config-full.json', {
+      headers: { 'If-None-Match': fullEtag },
+    });
+    assert(fullNotModified.status === 304, 'conditional full config request must return 304');
+    assert(await fullNotModified.text() === '', '304 full config response must have an empty body');
+    assert(fullNotModified.headers.get('etag') === fullEtag,
+      '304 full config response must keep its ETag');
+    assert(fullNotModified.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
+      '304 full config response must keep its download header');
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      '304 full response cache hit must skip config state reads; accessed=' + cached.accessedKeys.join(','));
 
     assert(first.headers.get('content-disposition') === null,
       'root response must not inherit the attachment header from /index.json');
@@ -940,11 +992,22 @@ async function readSites(response) {
     assert(!leanKeys.has('lean-nonquick-type3'), 'lean startup must remove unpinned non-quick type3 sources');
     assert(leanKeys.has('lean-local-plugin'), 'lean startup must keep non-searchable local functional plugins');
     assert(!leanKeys.has('lean-remote-plugin'), 'lean startup must remove non-searchable remote JAR plugins');
-    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-')).length === 22,
-      'lean startup must keep every non-type3 quick source regardless of the type3 budget');
-    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-') && site.quickSearch !== 0).length >= 20,
+    const keptLeanQuick = leanSites
+      .filter((site) => site.key.startsWith('lean-json-quick-'))
+      .map((site) => site.key);
+    assert(keptLeanQuick.length === 20,
+      'lean startup must keep only the top 20 non-type3 quick sources; got ' + keptLeanQuick.length);
+    assert(keptLeanQuick.join(',') === verifiedQuickSites.slice(0, 20).map((site) => site.key).join(','),
+      'lean startup must preserve quality ordering inside the quick-source budget');
+    assert(!leanKeys.has('lean-json-quick-20') && !leanKeys.has('lean-json-quick-21'),
+      'lean startup must remove non-type3 quick sources beyond the startup budget');
+    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-') && site.quickSearch !== 0).length === 20,
       'remote type3 plugins must not consume the non-type3 quick-search budget');
     assert(leanSites.some((site) => site.type === 3), 'lean startup must retain type3 sites within policy');
+    const leanFullSites = await readSites(await lean.app.request('https://box.example/config-full.json'));
+    assert(leanFullSites.some((site) => site.key === 'lean-json-quick-20')
+      && leanFullSites.some((site) => site.key === 'lean-json-quick-21'),
+      '/config-full.json must retain ordinary quick sources outside the startup budget');
     const leanAuthSites = await readSites(await lean.app.request('https://box.example/auth/code-a/'));
     assert(!leanAuthSites.some((site) => site.key === 'lean-type3-22'),
       'authenticated root config must apply the same lean type3 trimming');
@@ -997,7 +1060,7 @@ async function readSites(response) {
     // remote spider. They must share the small remote-plugin startup budget
     // and must not be mistaken for local inline plugins.
     const sharedSpider = 'https://source.example/shared-spider.jar';
-    const startupQuickLimit = process.env.PORT ? 32 : 20;
+    const startupQuickLimit = 20;
     const sharedQuickSites = Array.from({ length: 5 }, (_, index) => ({
       key: 'shared-quick-' + index,
       name: '共享插件源 ' + index,
@@ -1052,7 +1115,7 @@ async function readSites(response) {
           key: site.key,
           name: site.name,
           grade: 'excellent',
-          speedMs: 100 + index,
+          speedMs: 100 + index * 100,
           result: 'ok',
           consecutiveFailures: 0,
           ...(index < 2 ? { jarProbeResult: 'ok' } : {}),
@@ -1061,7 +1124,7 @@ async function readSites(response) {
           key: site.key,
           name: site.name,
           grade: 'excellent',
-          speedMs: 200 + index,
+          speedMs: 1000 + index * 100,
           result: 'ok',
           consecutiveFailures: 0,
         })),
@@ -1093,15 +1156,22 @@ async function readSites(response) {
     assert(!sharedKeys.has('shared-plugin'), 'lean startup must drop non-searchable sites that inherit a remote global spider');
     assert(sharedKeys.has('shared-pinned'), 'pinned sites inheriting a remote global spider must be kept');
     const sharedOrdinary = sharedSites.filter((site) => site.key.startsWith('shared-json-quick-'));
-    assert(sharedOrdinary.length === startupQuickLimit + 2, 'ordinary quick-search sources must not be dropped by the remote type3 budget');
+    assert(sharedOrdinary.length === startupQuickLimit,
+      'lean startup must cap ordinary quick-search sources at the shared budget');
     assert(sharedOrdinary.filter((site) => site.quickSearch === 1).length === startupQuickLimit,
       'inherited-spider type3 sources must not consume the ordinary quick-search budget');
+    assert(!sharedKeys.has('shared-json-quick-' + startupQuickLimit)
+      && !sharedKeys.has('shared-json-quick-' + (startupQuickLimit + 1)),
+      'lean startup must omit ordinary quick sources beyond the shared budget; kept '
+        + sharedOrdinary.map((site) => site.key).join(','));
     assert(sharedRoot.spider === sharedSpider,
       'a config with retained inherited-spider type3 sources must keep the global spider');
     const sharedFull = await readConfig(await sharedApp.app.request('https://box.example/config-full.json'));
     assert(sharedFull.sites.some((site) => site.key === 'shared-nonquick')
       && sharedFull.sites.some((site) => site.key === 'shared-plugin'),
       '/config-full.json must still expose the complete inherited-spider source set');
+    assert(sharedFull.sites.some((site) => site.key === 'shared-json-quick-' + startupQuickLimit),
+      '/config-full.json must still expose ordinary quick sources beyond the startup budget');
   }
 
   {

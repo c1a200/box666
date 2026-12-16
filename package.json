@@ -15,6 +15,7 @@
     "release:minor": "bash scripts/release.sh minor",
     "release:major": "bash scripts/release.sh major",
     "check:admin": "node scripts/check-admin-inline-scripts.js",
+    "check:jar": "node scripts/regression-jar-proxy.cjs",
     "check:quality": "node scripts/regression-quality-pool.cjs",
     "check:routes": "node scripts/regression-routes.cjs",
     "check:live": "node scripts/regression-live-manifest.cjs",

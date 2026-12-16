@@ -1,4 +1,5 @@
 FROM node:20-slim AS builder
+ARG GIT_COMMIT=unknown
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends python3 build-essential && \

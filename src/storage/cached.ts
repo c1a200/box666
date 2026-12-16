@@ -13,7 +13,9 @@ interface ResponseCacheEntry {
   expiresAt: number;
 }
 
-const RESPONSE_CACHE_TTL_MS = 15000;
+// 最终配置响应独立于底层 KV 读缓存计 TTL。底层仍保持短缓存以尽快感知写入，
+// 已生成的配置响应可稳定复用 30 秒，并与 HTTP Cache-Control 对齐。
+export const RESPONSE_CACHE_TTL_MS = 30000;
 const RESPONSE_CACHE_MAX_ENTRIES = 32;
 
 // CF 每次请求都会创建新的 MemoryCachedStorage，但同一 isolate 复用同一个
@@ -41,6 +43,7 @@ function pruneResponseCache(responseCache: Map<string, ResponseCacheEntry>, now:
 }
 
 export class MemoryCachedStorage implements Storage {
+  readonly localWriteBackfill: boolean;
   private delegate: Storage;
   private cache: StorageCache;
   private responseCache: Map<string, ResponseCacheEntry>;
@@ -48,6 +51,7 @@ export class MemoryCachedStorage implements Storage {
 
   constructor(delegate: Storage, ttlMs = 15000, cache: StorageCache = new Map()) {
     this.delegate = delegate;
+    this.localWriteBackfill = delegate.localWriteBackfill === true;
     this.ttlMs = ttlMs;
     this.cache = cache;
     this.responseCache = getResponseCache(cache);
@@ -133,10 +137,8 @@ export class MemoryCachedStorage implements Storage {
 
   putCachedResponse(key: string, body: string): void {
     const now = Date.now();
-    const ttlMs = Math.max(0, Math.min(this.ttlMs, RESPONSE_CACHE_TTL_MS));
     this.responseCache.delete(key);
-    if (ttlMs === 0) return;
-    this.responseCache.set(key, { body, expiresAt: now + ttlMs });
+    this.responseCache.set(key, { body, expiresAt: now + RESPONSE_CACHE_TTL_MS });
     if (this.responseCache.size > RESPONSE_CACHE_MAX_ENTRIES) {
       pruneResponseCache(this.responseCache, now);
     }

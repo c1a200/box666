@@ -5,9 +5,11 @@ import type { Storage } from '../storage/interface';
 
 const KV_JAR_PREFIX = 'jar:';
 export const KV_JAR_READY_INDEX = 'jar_ready_index';
+export const KV_JAR_URL_INDEX = 'jar_url_index';
 export const KV_JAR_BIN_PREFIX = 'jar_bin:';
 // 启动裁剪只认已完成的预取结果。这个标记与二进制分开保存，便于 Render 用本地文件快速判断。
 export const JAR_CACHE_READY_VERSION = 'ready-v1';
+const JAR_URL_INDEX_VERSION = 'jar-url-index-v1';
 const JAR_PREFETCH_CONCURRENCY = 3;
 const JAR_PREFETCH_TIMEOUT_MS = 8000;
 const JAR_PREFETCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -94,6 +96,71 @@ export interface JarEntry {
   url?: string;
 }
 
+interface JarUrlIndex {
+  version: string;
+  updatedAt: string;
+  mappings: Record<string, string>;
+}
+
+function parseJarUrlIndex(raw: string | null): JarUrlIndex {
+  const empty: JarUrlIndex = {
+    version: JAR_URL_INDEX_VERSION,
+    updatedAt: '',
+    mappings: {},
+  };
+  if (!raw) return empty;
+  try {
+    const parsed = JSON.parse(raw) as Partial<JarUrlIndex>;
+    if (parsed.version !== JAR_URL_INDEX_VERSION) return empty;
+    if (!parsed.mappings || typeof parsed.mappings !== 'object' || Array.isArray(parsed.mappings)) {
+      return empty;
+    }
+    const mappings: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed.mappings)) {
+      if (!key || typeof value !== 'string' || !/^https?:\/\//i.test(value)) continue;
+      mappings[key] = value;
+    }
+    return {
+      version: JAR_URL_INDEX_VERSION,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      mappings,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+let jarUrlIndexWriteQueue: Promise<void> = Promise.resolve();
+
+async function updateJarUrlIndex(storage: Storage, entries: JarEntry[]): Promise<void> {
+  const unique = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.key && typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url)) {
+      unique.set(entry.key, entry.url);
+    }
+  }
+  if (unique.size === 0) return;
+
+  // 与 ready index 相同：实例内串行，重新读取并只增不减；已有 key 的原始 URL 不覆盖。
+  const run = jarUrlIndexWriteQueue.catch(() => {}).then(async () => {
+    const current = parseJarUrlIndex(await storage.get(KV_JAR_URL_INDEX));
+    let changed = false;
+    for (const [key, url] of unique) {
+      if (Object.prototype.hasOwnProperty.call(current.mappings, key)) continue;
+      current.mappings[key] = url;
+      changed = true;
+    }
+    if (!changed) return;
+    await storage.put(KV_JAR_URL_INDEX, JSON.stringify({
+      version: JAR_URL_INDEX_VERSION,
+      updatedAt: new Date().toISOString(),
+      mappings: current.mappings,
+    } satisfies JarUrlIndex));
+  });
+  jarUrlIndexWriteQueue = run.catch(() => {});
+  return run;
+}
+
 export async function rewriteJarUrls(
   config: TVBoxConfig,
   workerBaseUrl: string,
@@ -141,6 +208,8 @@ export async function rewriteJarUrls(
     console.log(`[jar-proxy] Mapped ${key} → ${url.substring(0, 60)}...`);
   }
 
+  const jarEntries = [...urlKeyMap.entries()].map(([url, key]) => ({ key, url }));
+  await updateJarUrlIndex(storage, jarEntries);
   console.log(`[jar-proxy] Wrote ${urlKeyMap.size} KV mappings`);
 
   // Step 3: 纯内存改写
@@ -160,9 +229,7 @@ export async function rewriteJarUrls(
     });
   }
 
-  options.onJarEntries?.(
-    [...urlKeyMap.entries()].map(([url, key]) => ({ key, url })),
-  );
+  options.onJarEntries?.(jarEntries);
 
   console.log(`[jar-proxy] Rewrote ${urlKeyMap.size} unique JAR URLs across config`);
   return result;
@@ -335,7 +402,21 @@ export async function prefetchJarBinaries(
  * 从 KV 查询 JAR key 对应的原始 URL
  */
 export async function lookupJarUrl(key: string, storage: Storage): Promise<string | null> {
-  return storage.get(`${KV_JAR_PREFIX}${key}`);
+  const direct = await storage.get(`${KV_JAR_PREFIX}${key}`);
+  if (direct) return direct;
+  const indexed = parseJarUrlIndex(await storage.get(KV_JAR_URL_INDEX)).mappings[key];
+  if (!indexed) return null;
+  if (storage.localWriteBackfill) {
+    try {
+      await storage.put(`${KV_JAR_PREFIX}${key}`, indexed);
+    } catch (error: unknown) {
+      console.warn(
+        `[jar-proxy] Failed to restore local mapping ${key}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+  return indexed;
 }
 
 /**

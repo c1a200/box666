@@ -8,7 +8,12 @@ const fs = require('fs');
 
 const pkg = require(path.join(__dirname, '..', 'package.json'));
 let commit = 'unknown';
-try { commit = execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim(); } catch {}
+const injectedCommit = (process.env.GIT_COMMIT || process.env.GITHUB_SHA || '').trim().slice(0, 7);
+if (injectedCommit) {
+  commit = injectedCommit;
+} else {
+  try { commit = execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim(); } catch {}
+}
 
 build({
   entryPoints: [path.join(__dirname, '..', 'src', 'node-entry.ts')],

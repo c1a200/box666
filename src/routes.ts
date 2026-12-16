@@ -1091,7 +1091,8 @@ export function createApp(deps: AppDeps): Hono {
    * 输入必须已经过 applySourceDistribution，避免全量快照在裁剪后重新补回。
    *
    * 轻量模式：
-   * - 非 type3 的快速搜索源仍按 maxStartupQuickSearch 分配 quickSearch 标记；
+   * - 非远程 type3 的可搜索源只保留质量顺序前 maxStartupQuickSearch 个，
+   *   其余从根配置移除；原始 quickSearch=0 的普通可搜索源也不下发；
    * - 置顶源始终保留；
    * - 依赖远程 JAR/扩展的 type3 源使用独立的小额启动预算（默认 3），
    *   预算内优先保留 jarProbeResult=ok 的源；
@@ -1152,32 +1153,62 @@ export function createApp(deps: AppDeps): Hono {
         || (!jar && globalSpiderRemote);
     };
 
-    let keptQuick = 0;
-    let startupSites = sitesWithOriginalQuickSearch.map((site) => {
-      if (site.searchable !== 1 || site.quickSearch === 0) return site;
-      // 轻量模式下远程 type3 走独立预算，不挤占普通源的 quick 名额。
-      if (leanStartup && site.type === 3 && isRemoteType3Plugin(site)) return site;
-      if (startupQuickLimit > 0 && keptQuick >= startupQuickLimit) {
-        return { ...site, quickSearch: 0 };
-      }
-      keptQuick++;
-      return site;
-    });
-
-    if (leanStartup) {
+    let startupSites = sitesWithOriginalQuickSearch;
+    if (!leanStartup) {
+      let keptQuick = 0;
+      startupSites = sitesWithOriginalQuickSearch.map((site) => {
+        if (site.searchable !== 1 || site.quickSearch === 0) return site;
+        if (startupQuickLimit > 0 && keptQuick >= startupQuickLimit) {
+          return { ...site, quickSearch: 0 };
+        }
+        keptQuick++;
+        return site;
+      });
+    } else {
       const jarProbeOkKeys = new Set<string>();
-      for (const entry of qualityPool?.entries || []) {
+      const startupQualityOrder = new Map<string, number>();
+      for (const [index, entry] of (qualityPool?.entries || []).entries()) {
         if (entry.jarProbeResult === 'ok') jarProbeOkKeys.add(entry.key);
+        if (!startupQualityOrder.has(entry.key)) startupQualityOrder.set(entry.key, index);
       }
+      // Category selection may have regrouped sites by source type. Restore the
+      // global quality-pool order before spending the startup budget.
+      const byStartupQuality = (sites: TVBoxSite[]): TVBoxSite[] => {
+        if (startupQualityOrder.size === 0) return sites;
+        return sites.slice().sort((a, b) => {
+          const aOrder = startupQualityOrder.get(a.key);
+          const bOrder = startupQualityOrder.get(b.key);
+          if (aOrder === undefined && bOrder === undefined) return 0;
+          if (aOrder === undefined) return 1;
+          if (bOrder === undefined) return -1;
+          return aOrder - bOrder;
+        });
+      };
+      const ordinaryQuickCandidates = byStartupQuality(
+        sitesWithOriginalQuickSearch.filter((site) => (
+          site.searchable === 1
+          && site.quickSearch !== 0
+          && !pinnedKeys.has(site.key)
+          && !(site.type === 3 && isRemoteType3Plugin(site))
+        )),
+      );
+      const allowedOrdinaryQuickKeys = new Set(
+        (startupQuickLimit > 0
+          ? ordinaryQuickCandidates.slice(0, startupQuickLimit)
+          : ordinaryQuickCandidates
+        ).map((site) => site.key),
+      );
       // 可搜索、原本参与快速搜索且依赖远程扩展的 type3 源，按“预检通过优先，
       // 其余保持质量池顺序”竞争独立启动预算；置顶源不占预算且始终保留。
-      const remoteType3Candidates = sitesWithOriginalQuickSearch.filter((site) => (
-        site.type === 3
-        && site.searchable === 1
-        && site.quickSearch !== 0
-        && isRemoteType3Plugin(site)
-        && !pinnedKeys.has(site.key)
-      ));
+      const remoteType3Candidates = byStartupQuality(
+        sitesWithOriginalQuickSearch.filter((site) => (
+          site.type === 3
+          && site.searchable === 1
+          && site.quickSearch !== 0
+          && isRemoteType3Plugin(site)
+          && !pinnedKeys.has(site.key)
+        )),
+      );
       const rankedRemoteType3 = [
         ...remoteType3Candidates.filter((site) => jarProbeOkKeys.has(site.key)),
         ...remoteType3Candidates.filter((site) => !jarProbeOkKeys.has(site.key)),
@@ -1187,19 +1218,24 @@ export function createApp(deps: AppDeps): Hono {
           .slice(0, Math.max(0, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT))
           .map((site) => site.key),
       );
-      startupSites = startupSites.filter((site) => {
-        if (site.type !== 3) return true;
+      startupSites = sitesWithOriginalQuickSearch.filter((site) => {
         if (pinnedKeys.has(site.key)) return true;
-        if (site.searchable !== 1) return !isRemoteType3Plugin(site);
-        if (!isRemoteType3Plugin(site)) return true;
-        if (site.quickSearch === 0) return false;
-        return allowedRemoteType3Keys.has(site.key);
+        if (site.type === 3 && isRemoteType3Plugin(site)) {
+          if (site.searchable !== 1 || site.quickSearch === 0) return false;
+          return allowedRemoteType3Keys.has(site.key);
+        }
+        if (site.searchable === 1) {
+          if (site.quickSearch === 0) return false;
+          return allowedOrdinaryQuickKeys.has(site.key);
+        }
+        return true;
       });
     }
 
     parsed.sites = startupSites;
     console.log('[startup] mode=' + (leanStartup ? 'lean' : 'full')
       + ' sites-kept=' + parsed.sites.length
+      + ' quick-kept=' + parsed.sites.filter((site) => site.searchable === 1 && site.quickSearch !== 0).length
       + ' type3-kept=' + parsed.sites.filter((site) => site.type === 3).length);
 
     // 主配置是否附带直播由直播管理页统一控制；不再隐式截断为固定条数。
@@ -1259,13 +1295,45 @@ export function createApp(deps: AppDeps): Hono {
     return parsed;
   }
 
-  function configBody(body: string, headers: Record<string, string>): Response {
+  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=60';
+
+  async function configEtag(body: string): Promise<string> {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+    const hex = Array.from(new Uint8Array(hash).subarray(0, 16))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    return `"${hex}"`;
+  }
+
+  function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+    if (!header) return false;
+    return header.split(',').some((raw) => {
+      const token = raw.trim();
+      if (token === '*') return true;
+      return (token.startsWith('W/') ? token.slice(2) : token) === etag;
+    });
+  }
+
+  async function configBody(
+    body: string,
+    headers: Record<string, string>,
+    ifNoneMatch?: string,
+  ): Promise<Response> {
     // 不手工压缩：Cloudflare 边缘可能在客户端未请求 gzip 时剥离
     // Content-Encoding，却保留压缩字节，导致 TVBox/影视仓 JSON 解析失败。
     // 始终保持原始 JSON，由平台按 Accept-Encoding 正常协商压缩。
+    const etag = await configEtag(body);
+    const responseHeaders = {
+      ...headers,
+      ETag: etag,
+      Vary: 'Accept-Encoding',
+    };
+    if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers: responseHeaders });
+    }
     return new Response(body, {
       status: 200,
-      headers: { ...headers, Vary: 'Accept-Encoding' },
+      headers: responseHeaders,
     });
   }
 
@@ -1284,7 +1352,7 @@ export function createApp(deps: AppDeps): Hono {
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'Cache-Control': CONFIG_RESPONSE_CACHE_CONTROL,
       'Access-Control-Allow-Origin': '*',
     };
     if (filename) headers['Content-Disposition'] = `attachment; filename="${filename}"`;
@@ -1292,7 +1360,7 @@ export function createApp(deps: AppDeps): Hono {
     const cacheKey = configResponseCacheKey('startup', ctx.rootBaseUrl, ctx.authPrefix);
     const cachedResponse = storage.getCachedResponse(cacheKey);
     if (cachedResponse !== null) {
-      return configBody(cachedResponse, headers);
+      return configBody(cachedResponse, headers, c.req.header('If-None-Match'));
     }
 
     const liveMode = await loadLiveOutputMode();
@@ -1320,7 +1388,7 @@ export function createApp(deps: AppDeps): Hono {
     }
 
     storage.putCachedResponse(cacheKey, body);
-    return configBody(body, headers);
+    return configBody(body, headers, c.req.header('If-None-Match'));
   }
   const handleRootConfig = (c: any) => respondStartupConfig(c);
   app.get('/', handleRootConfig);
@@ -1476,14 +1544,14 @@ export function createApp(deps: AppDeps): Hono {
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Cache-Control': CONFIG_RESPONSE_CACHE_CONTROL,
         'Access-Control-Allow-Origin': '*',
         'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
       };
       const cacheKey = configResponseCacheKey('full', ctx.rootBaseUrl, ctx.authPrefix);
       const cachedResponse = storage.getCachedResponse(cacheKey);
       if (cachedResponse !== null) {
-        return configBody(cachedResponse, headers);
+        return configBody(cachedResponse, headers, c.req.header('If-None-Match'));
       }
 
       stage = 'prefetch-full-config';
@@ -1521,7 +1589,7 @@ export function createApp(deps: AppDeps): Hono {
         body = applyClientPresentationToConfig(next, ctx);
       }
       storage.putCachedResponse(cacheKey, body);
-      return configBody(body, headers);
+      return configBody(body, headers, c.req.header('If-None-Match'));
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       logger.errorFields('routes', 'config-full-failed', { stage, message });
