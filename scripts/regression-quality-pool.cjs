@@ -1,10 +1,13 @@
+const fs = require('fs');
 const path = require('path');
 const { buildSync } = require('esbuild');
 
 const root = path.resolve(__dirname, '..');
 const outDir = path.join(root, '.tmp-regression-build');
+fs.mkdirSync(outDir, { recursive: true });
 const outfile = path.join(outDir, 'quality.cjs');
 const jarHealthOutfile = path.join(outDir, 'jar-health.cjs');
+const searchQuotaOutfile = path.join(outDir, 'search-quota.cjs');
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/quality.ts')],
@@ -24,6 +27,15 @@ buildSync({
   outfile: jarHealthOutfile,
 });
 
+buildSync({
+  entryPoints: [path.join(root, 'src/core/search-quota.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: searchQuotaOutfile,
+});
+
 const {
   getQualityPoolHealth,
   QUALITY_POOL_FRESH_TTL_MS,
@@ -36,7 +48,8 @@ const {
   loadQualityPool,
   qualityScoreForEntry,
 } = require(outfile);
-const { probeJarHealth } = require(jarHealthOutfile);
+const { fetchJarProbe, probeJarHealth } = require(jarHealthOutfile);
+const { probeAndPruneParses } = require(searchQuotaOutfile);
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -433,6 +446,101 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
         'proxy JAR mapping lookups must run concurrently; max concurrent=' + maxLookups);
       assert(elapsedMs < 220,
         'proxy JAR mapping lookups must not run serially; elapsed=' + elapsedMs + 'ms');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
+    const originalFetch = global.fetch;
+    try {
+      global.fetch = async (url) => {
+        const text = String(url);
+        if (text.endsWith('/empty')) {
+          return new Response('', { status: 200 });
+        }
+        if (text.endsWith('/placeholder')) {
+          return new Response('<html><body>江湖路远，后会无期</body></html>', { status: 200 });
+        }
+        if (text.endsWith('/restricted')) {
+          return new Response('unauthorized', { status: 401 });
+        }
+        return new Response('<html><body><script>var parser = true;</script></body></html>', {
+          status: 200,
+        });
+      };
+      const mixed = await probeAndPruneParses([
+        { name: '空正文', url: 'https://parse.example/empty' },
+        { name: '占位页', url: 'https://parse.example/placeholder' },
+        { name: '受限入口', url: 'https://parse.example/restricted' },
+        { name: '正常入口', url: 'https://parse.example/healthy' },
+      ], 500, 4, 10, true);
+      assert(mixed.parses.length === 2,
+        'empty and placeholder parser pages must be removed while normal and 401 entries stay');
+      const keptNames = new Set(mixed.parses.map((parse) => parse.name));
+      assert(keptNames.has('正常入口') && keptNames.has('受限入口'),
+        'normal parser pages and 401 entries must be retained');
+      assert(mixed.report.invalidBodies === 2 && mixed.report.removed === 2
+        && mixed.report.failedProbe === false,
+      'empty and placeholder bodies must be reported as definitive invalid responses');
+
+      let retryCalls = 0;
+      global.fetch = async () => {
+        retryCalls++;
+        if (retryCalls === 1) return new Response('busy', { status: 503 });
+        return new Response('<html><body>healthy parser</body></html>', { status: 200 });
+      };
+      const retried = await probeAndPruneParses([
+        { name: '重试成功', url: 'https://parse.example/retry' },
+      ], 500, 1, 10, true);
+      assert(retryCalls === 2 && retried.parses.length === 1
+        && retried.report.removed === 0 && retried.report.failedProbe === false,
+      'a transient parser 5xx must be retried once and retained when the retry succeeds');
+
+      let networkFailureCalls = 0;
+      global.fetch = async () => {
+        networkFailureCalls++;
+        throw new TypeError('network unavailable');
+      };
+      const failedParses = [
+        { name: '网络失败1', url: 'https://parse.example/offline-1' },
+        { name: '网络失败2', url: 'https://parse.example/offline-2' },
+        { name: '网络失败3', url: 'https://parse.example/offline-3' },
+        { name: '网络失败4', url: 'https://parse.example/offline-4' },
+      ];
+      const networkFailure = await probeAndPruneParses(failedParses, 500, 4, 10, true);
+      assert(networkFailureCalls === 8,
+        'network failures must receive one retry each within the probe budget');
+      assert(networkFailure.report.failedProbe === true
+        && networkFailure.report.removed === 0
+        && networkFailure.report.removedNames.length === 0
+        && networkFailure.parses.length === failedParses.length,
+      'an all-network-failure probe must preserve every parser instead of emptying the list');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    const originalFetch = global.fetch;
+    try {
+      for (const firstFailure of ['network', '503']) {
+        let calls = 0;
+        global.fetch = async () => {
+          calls++;
+          if (calls === 1) {
+            if (firstFailure === 'network') throw new TypeError('connection reset');
+            return new Response('busy', { status: 503 });
+          }
+          return new Response(emptyZip, { status: 200 });
+        };
+        const probe = await fetchJarProbe('https://jar.example/retry-' + firstFailure + '.jar', 1000);
+        assert(calls === 2 && probe.result === 'ok' && probe.status === 200
+          && probe.bytes?.byteLength === emptyZip.byteLength,
+        'JAR probe must retry once after a transient ' + firstFailure + ' failure');
+      }
     } finally {
       global.fetch = originalFetch;
     }

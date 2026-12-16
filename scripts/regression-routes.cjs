@@ -269,7 +269,7 @@ function makeApp(overrides = {}) {
   const app = createApp({
     storage,
     config,
-    triggerRefresh: async () => ({ started: true, running: false, completed: true }),
+    triggerRefresh: async () => ({ started: true, running: false, completed: true, status: 'completed' }),
     ...(overrides.deps || {}),
   });
   return { app, storage };
@@ -335,8 +335,8 @@ async function readSites(response) {
       + first.headers.get('content-length'));
     assert(firstContentLength > firstBody.length,
       'root config content length must count UTF-8 bytes rather than JavaScript characters');
-    assert(first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      'root config must expose a short shared cache policy');
+    assert(first.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+      'root config must expose the shared client cache policy');
     const firstEtag = first.headers.get('etag');
     assert(typeof firstEtag === 'string' && /^"[0-9a-f]{32}"$/.test(firstEtag),
       'root config must expose a stable SHA-256 ETag; got ' + firstEtag);
@@ -361,8 +361,8 @@ async function readSites(response) {
       '304 root config response must not carry a body content length');
     assert(notModified.headers.get('etag') === firstEtag,
       '304 root response must keep its ETag');
-    assert(notModified.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      '304 root response must keep its cache policy');
+    assert(notModified.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+      '304 root response must keep its shared client cache policy');
     assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
       '304 response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
 
@@ -373,8 +373,8 @@ async function readSites(response) {
       '/index.json must expose the exact UTF-8 byte length of the startup body');
     assert(index.headers.get('etag') === firstEtag,
       '/index.json must use the same ETag as the root startup body');
-    assert(index.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      '/index.json must expose the same short shared cache policy');
+    assert(index.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+      '/index.json must expose the same shared client cache policy');
     assert(index.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
       '/index.json must keep its download header on cached responses');
     const indexNotModified = await tracked.app.request('https://box.example/index.json', {
@@ -391,8 +391,8 @@ async function readSites(response) {
 
     const full = await tracked.app.request('https://box.example/config-full.json');
     assert(full.status === 200, 'full config request should return 200');
-    assert(full.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      'full config must expose a short shared cache policy');
+    assert(full.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+      'full config must expose the shared client cache policy');
     const fullEtag = full.headers.get('etag');
     assert(typeof fullEtag === 'string' && /^"[0-9a-f]{32}"$/.test(fullEtag),
       'full config must expose a stable SHA-256 ETag; got ' + fullEtag);
@@ -2912,6 +2912,42 @@ async function readSites(response) {
   }
 
   {
+    // ── /refresh 状态映射：skipped→409, running→202, completed→200, 缺失/错误→500 ──
+    async function postRefresh(triggerRefresh) {
+      const { app } = makeApp({ deps: { triggerRefresh } });
+      return app.request('https://box.example/refresh', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-token' },
+      });
+    }
+    const skipped = await postRefresh(async () => ({
+      started: false, running: true, completed: false, status: 'skipped', skipped: true, message: 'already running',
+    }));
+    assert(skipped.status === 409, '/refresh must return 409 when aggregation is already running');
+    const running = await postRefresh(async () => ({
+      started: true, running: true, completed: false, status: 'running',
+    }));
+    assert(running.status === 202, '/refresh must return 202 when aggregation has started');
+    const completed = await postRefresh(async () => ({
+      started: true, running: false, completed: true, status: 'completed',
+    }));
+    assert(completed.status === 200, '/refresh must return 200 when aggregation completed inline');
+    const missing = await postRefresh(async () => undefined);
+    assert(missing.status === 500, '/refresh must return 500 when triggerRefresh returns no result');
+    const missingBody = await missing.json();
+    assert(missingBody.completed !== true && missingBody.success === false,
+      '/refresh must not fabricate a completed result when no trigger result exists');
+    const failed = await postRefresh(async () => ({
+      started: false, running: false, completed: false, status: 'error', message: 'boom',
+    }));
+    assert(failed.status === 500, '/refresh must return 500 for an explicit error result');
+    const thrown = await postRefresh(async () => {
+      throw new Error('trigger failed');
+    });
+    assert(thrown.status === 500, '/refresh must return 500 when the trigger throws');
+  }
+
+  {
     // ── JAR 代理：坏缓存拦截、校验头、失败退避与缓存命中 ──
     const originalFetch = global.fetch;
     const originalCaches = globalThis.caches;
@@ -2933,6 +2969,23 @@ async function readSites(response) {
       },
     };
     globalThis.caches = { default: mockCache };
+    async function waitFor(check, message, attempts = 80) {
+      for (let i = 0; i < attempts; i++) {
+        if (await check()) return;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error(message);
+    }
+    class OrderTrackingStorage extends MemoryStorage {
+      constructor(seed = {}) {
+        super(seed);
+        this.putKeys = [];
+      }
+      async put(key, value) {
+        this.putKeys.push(key);
+        return super.put(key, value);
+      }
+    }
 
     const cfBadKey = 'cfbad' + unique();
     const cfGoodKey = 'cfgood' + unique();
@@ -2941,7 +2994,7 @@ async function readSites(response) {
     let cfFetches = 0;
     global.fetch = async (url) => {
       cfFetches++;
-      if (String(url) === cfGoodUrl) return new Response(emptyZip, { status: 200 });
+      if (String(url) !== cfBadUrl) return new Response(emptyZip, { status: 200 });
       return new Response('not-a-zip', { status: 200 });
     };
     try {
@@ -2970,11 +3023,63 @@ async function readSites(response) {
       const goodFirst = await cf.app.request('https://box.example/jar/' + cfGoodKey);
       assert(goodFirst.status === 200, 'CF valid JAR should return 200');
       assert(goodFirst.headers.get('x-tvbox-jar-validated') === '1', 'CF valid JAR should carry validation header');
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await waitFor(
+        async () => (await cf.storage.get('jar_bin:' + cfGoodKey)) !== null,
+        'CF origin JAR should persist its binary into KV',
+      );
+      const cfReadyAfterOrigin = JSON.parse(await cf.storage.get('jar_ready_index') || '{"keys":[]}');
+      assert(cfReadyAfterOrigin.keys.includes(cfGoodKey),
+        'CF origin JAR should be marked ready only after binary persistence');
       const goodSecond = await cf.app.request('https://box.example/jar/' + cfGoodKey);
       assert(goodSecond.status === 200 && goodSecond.headers.get('x-tvbox-jar-validated') === '1',
         'CF validated cache hit should keep validation header');
       assert(cfFetches === 2, 'CF validated cache hit must not refetch origin');
+
+      // validated cache hit 也必须补齐 jar_bin 与 ready，而不是只返回缓存。
+      const cfCacheFillKey = 'cfcache' + unique();
+      cacheStore.set(
+        'https://box.example/jar/' + cfCacheFillKey,
+        new Response(emptyZip, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-TVBox-Jar-Validated': '1',
+          },
+        }),
+      );
+      const cfCacheFill = makeApp({
+        storageSeed: { ['jar:' + cfCacheFillKey]: 'https://origin.example/' + cfCacheFillKey + '.jar' },
+      });
+      const cacheFillResponse = await cfCacheFill.app.request('https://box.example/jar/' + cfCacheFillKey);
+      assert(cacheFillResponse.status === 200, 'CF validated cache hit should return 200');
+      await waitFor(
+        async () => (await cfCacheFill.storage.get('jar_bin:' + cfCacheFillKey)) !== null,
+        'CF validated cache hit should backfill jar_bin into KV',
+      );
+      const cacheFillReady = JSON.parse(await cfCacheFill.storage.get('jar_ready_index') || '{"keys":[]}');
+      assert(cacheFillReady.keys.includes(cfCacheFillKey),
+        'CF validated cache hit should mark ready after backfilling jar_bin');
+      assert(cfFetches === 2, 'CF validated cache hit backfill must not fetch origin');
+
+      // 持久化顺序：jar_bin 必须先于 ready 索引写入。
+      const cfOrderKey = 'cforder' + unique();
+      const cfOrder = makeApp({
+        storageClass: OrderTrackingStorage,
+        storageSeed: { ['jar:' + cfOrderKey]: 'https://origin.example/' + cfOrderKey + '.jar' },
+      });
+      const orderResponse = await cfOrder.app.request('https://box.example/jar/' + cfOrderKey);
+      assert(orderResponse.status === 200, 'CF origin JAR for order check should return 200');
+      await waitFor(
+        async () => {
+          const raw = await cfOrder.storage.get('jar_ready_index');
+          return raw ? JSON.parse(raw).keys.includes(cfOrderKey) : false;
+        },
+        'CF origin JAR should eventually be marked ready',
+      );
+      const binPosition = cfOrder.storage.putKeys.indexOf('jar_bin:' + cfOrderKey);
+      const readyPosition = cfOrder.storage.putKeys.indexOf('jar_ready_index');
+      assert(binPosition >= 0 && readyPosition >= 0 && binPosition < readyPosition,
+        'CF JAR must persist jar_bin before marking ready; puts=' + cfOrder.storage.putKeys.join(','));
     } finally {
       global.fetch = originalFetch;
       if (originalCaches === undefined) delete globalThis.caches;
@@ -3024,6 +3129,35 @@ async function readSites(response) {
       if (originalDataDir === undefined) delete process.env.DATA_DIR;
       else process.env.DATA_DIR = originalDataDir;
       fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+
+    // Node 写盘失败时仍返回已验证字节，但不能标记 ready 污染后续预取。
+    const blockedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvbox-jar-blocked-'));
+    const originalBlockedDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = blockedDir;
+    fs.writeFileSync(path.join(blockedDir, 'jars'), 'not a directory');
+    const nodeOrderKey = 'nodewritefail' + unique();
+    global.fetch = async () => new Response(emptyZip, { status: 200 });
+    try {
+      const blocked = makeApp({
+        config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+        storageSeed: {
+          ['jar:' + nodeOrderKey]: 'https://origin.example/' + nodeOrderKey + '.jar',
+        },
+      });
+      const response = await blocked.app.request('https://render.example/jar/' + nodeOrderKey);
+      assert(response.status === 200 && response.headers.get('x-tvbox-jar-validated') === '1',
+        'Node should still serve validated bytes when disk cache write fails');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const rawReady = await blocked.storage.get('jar_ready_index');
+      const blockedReadyKeys = rawReady ? JSON.parse(rawReady).keys : [];
+      assert(!blockedReadyKeys.includes(nodeOrderKey),
+        'Node must not mark JAR ready when the disk write failed');
+    } finally {
+      global.fetch = originalFetch;
+      if (originalBlockedDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = originalBlockedDataDir;
+      fs.rmSync(blockedDir, { recursive: true, force: true });
     }
   }
 

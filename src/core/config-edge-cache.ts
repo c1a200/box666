@@ -88,6 +88,9 @@ function matchesIfNoneMatch(header: string | null, etag: string): boolean {
 function clientHeaders(source: Headers, omitBodyHeaders = false): Headers {
   const headers = new Headers(source);
   headers.delete(CACHED_AT_HEADER);
+  // Cache API 会按内部存储时长累加 Age；对外恢复较短的客户端缓存策略时，
+  // 这个内部年龄不能泄漏，否则 Age 很快超过 max-age，客户端会反复重新下载。
+  headers.delete('Age');
   const originalCacheControl = headers.get(ORIGIN_CACHE_CONTROL_HEADER);
   headers.delete(ORIGIN_CACHE_CONTROL_HEADER);
   if (originalCacheControl !== null) headers.set('Cache-Control', originalCacheControl);

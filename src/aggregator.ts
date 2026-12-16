@@ -50,18 +50,23 @@ function publicConfig<T extends { sites?: Array<{ __upstreamNames?: string[] }> 
 export interface AggregationRunOptions {
   waitUntil?: (task: Promise<void>) => void;
   writeBinary?: (key: string, bytes: Uint8Array) => Promise<void>;
+  isBinaryReady?: (entry: JarEntry) => Promise<boolean>;
 }
+
+export type AggregationRunResult =
+  | { status: 'completed' }
+  | { status: 'skipped'; reason: string };
 
 export async function runAggregation(
   storage: Storage,
   config: AppConfig,
   options: AggregationRunOptions = {},
-): Promise<void> {
+): Promise<AggregationRunResult> {
   const startTime = Date.now();
   logger.info('aggregation', 'Starting...');
 
   try {
-    await _runAggregation(storage, config, startTime, options);
+    return await _runAggregation(storage, config, startTime, options);
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
     const stack = error instanceof Error ? error.stack : '';
@@ -98,7 +103,7 @@ export async function runAggregation(
   }
 }
 
-async function _runAggregation(storage: Storage, config: AppConfig, startTime: number, options: AggregationRunOptions): Promise<void> {
+async function _runAggregation(storage: Storage, config: AppConfig, startTime: number, options: AggregationRunOptions): Promise<AggregationRunResult> {
 
   // ── 日志收集用局部变量 ──
   let logFetchResults: SourceFetchResult[] = [];
@@ -170,7 +175,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
 
   if (sources.length === 0 && !hasMacCMS) {
     logger.warn('aggregation', 'No sources configured, nothing to do');
-    return;
+    return { status: 'skipped', reason: 'no-sources' };
   }
 
   const activeSources = sources.filter(s => !s.disabled);
@@ -236,7 +241,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
 
   if (sourcedConfigs.length === 0 && inlineConfigs.length === 0 && macCMSConfigs.length === 0) {
     logger.warn('aggregation', 'No valid configs fetched and no MacCMS/inline sources, keeping previous cache');
-    return;
+    return { status: 'skipped', reason: 'no-valid-configs' };
   }
 
   // Step 3: 用 fetch 耗时筛选配置源
@@ -722,6 +727,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
       timeouts: parseReport.timeouts,
       httpErrors: parseReport.httpErrors,
       networkErrors: parseReport.networkErrors,
+      invalidBodies: parseReport.invalidBodies,
       failedProbe: parseReport.failedProbe === true,
       parseLimit: parseReport.parseLimit ?? 0,
       parseTruncated: parseReport.parseTruncated ?? 0,
@@ -747,6 +753,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   if (jarEntries.length > 0) {
     const prefetchTask = prefetchJarBinaries(storage, jarEntries, {
       writeBinary: options.writeBinary,
+      isBinaryReady: options.isBinaryReady,
       maxEntries: config.workerBaseUrl
         ? JAR_PREFETCH_CF_MAX_ENTRIES
         : JAR_PREFETCH_NODE_MAX_ENTRIES,
@@ -925,6 +932,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   if (addedSites.length > 0 || removedSites.length > 0) {
     logger.infoFields('aggregation', 'site-diff', { added: addedSites.length, removed: removedSites.length });
   }
+  return { status: 'completed' };
 }
 
 /**

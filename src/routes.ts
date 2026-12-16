@@ -10,7 +10,7 @@ import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from '.
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, uint8ArrayToBase64, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString, KV_JAR_BIN_PREFIX } from './core/jar-proxy';
 import { validateJarBytes } from './core/jar-validation';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
@@ -54,11 +54,13 @@ export interface AggregationTriggerResult {
   started: boolean;
   running: boolean;
   completed: boolean;
+  status?: 'completed' | 'skipped' | 'running' | 'error';
   skipped?: boolean;
   timedOut?: boolean;
   abandoned?: boolean;
   runId?: string;
   startedAt?: string;
+  updatedAt?: string;
   phase?: string;
   elapsedMs?: number;
   message?: string;
@@ -379,15 +381,7 @@ export function createApp(deps: AppDeps): Hono {
     : new MemoryCachedStorage(rawStorage);
 
   const origTriggerRefresh = deps.triggerRefresh;
-  const triggerRefresh = async () => {
-    const result = await origTriggerRefresh();
-    return result ?? {
-      started: true,
-      running: false,
-      completed: true,
-      message: 'Refresh completed',
-    };
-  };
+  const triggerRefresh = async () => origTriggerRefresh();
 
   const { config } = deps;
 
@@ -1350,7 +1344,7 @@ export function createApp(deps: AppDeps): Hono {
     return parsed;
   }
 
-  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=60';
+  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=86400';
 
   async function configEtag(body: string): Promise<string> {
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
@@ -2694,7 +2688,25 @@ export function createApp(deps: AppDeps): Hono {
       if (cached) {
         if (cached.headers.get('X-TVBox-Jar-Validated') === '1') {
           clearJarFailure(failureScope, key);
-          scheduleBackgroundTask(c, markJarReady(storage, key).catch(() => {}));
+          const cachedCopy = cached.clone();
+          scheduleBackgroundTask(
+            c,
+            (async () => {
+              // 命中已验证缓存也要补齐 KV 二进制，保证后续边缘未命中/预取校验
+              // 时仍有持久化副本，而不是只留下 ready 标记。
+              const existing = await storage.get(`${KV_JAR_BIN_PREFIX}${key}`);
+              if (!existing) {
+                const bytes = new Uint8Array(await cachedCopy.arrayBuffer());
+                const validation = validateJarBytes(bytes, expectedMd5);
+                if (!validation.valid) {
+                  await removeJarReady(storage, key).catch(() => {});
+                  return;
+                }
+                await storage.put(`${KV_JAR_BIN_PREFIX}${key}`, uint8ArrayToBase64(bytes));
+              }
+              await markJarReady(storage, key);
+            })().catch(() => {}),
+          );
           return cached;
         }
         const cachedBytes = new Uint8Array(await cached.arrayBuffer());
@@ -2709,12 +2721,16 @@ export function createApp(deps: AppDeps): Hono {
               'X-TVBox-Jar-Validated': '1',
             },
           });
+          const cacheCopy = response.clone();
           scheduleBackgroundTask(
             c,
-            Promise.all([
-              cache.put(cacheKey, response.clone()),
-              markJarReady(storage, key),
-            ]).then(() => undefined),
+            (async () => {
+              await storage.put(`${KV_JAR_BIN_PREFIX}${key}`, uint8ArrayToBase64(cachedBytes));
+              await Promise.all([
+                cache.put(cacheKey, cacheCopy),
+                markJarReady(storage, key),
+              ]);
+            })().catch(() => {}),
           );
           return response;
         }
@@ -2740,12 +2756,13 @@ export function createApp(deps: AppDeps): Hono {
           if (validation.valid) {
             clearJarFailure(failureScope, key);
             const response = new Response(binary, { headers: binaryHeaders });
+            const cacheCopy = response.clone();
             scheduleBackgroundTask(
               c,
               Promise.all([
-                cache.put(cacheKey, response.clone()),
+                cache.put(cacheKey, cacheCopy),
                 markJarReady(storage, key),
-              ]).then(() => undefined),
+              ]).then(() => undefined).catch(() => {}),
             );
             return response;
           }
@@ -2783,12 +2800,17 @@ export function createApp(deps: AppDeps): Hono {
           if (validation.valid) {
             clearJarFailure(failureScope, key);
             const response = new Response(binary, { headers: binaryHeaders });
+            const cacheCopy = response.clone();
             scheduleBackgroundTask(
               c,
-              Promise.all([
-                cache.put(cacheKey, response.clone()),
-                markJarReady(storage, key),
-              ]).then(() => undefined),
+              (async () => {
+                // 必须先持久化二进制再标记 ready，避免 ready 索引指向空数据。
+                await storage.put(`${KV_JAR_BIN_PREFIX}${key}`, uint8ArrayToBase64(binary));
+                await Promise.all([
+                  cache.put(cacheKey, cacheCopy),
+                  markJarReady(storage, key),
+                ]);
+              })().catch(() => {}),
             );
             return response;
           }
@@ -2938,12 +2960,18 @@ export function createApp(deps: AppDeps): Hono {
           const validation = validateJarBytes(bytes, expectedMd5);
           if (validation.valid) {
             clearJarFailure(failureScope, key);
+            let persisted = false;
             try {
               writeJarCacheAtomically(cachePath, bytes);
+              persisted = true;
             } catch (error: unknown) {
               console.log(`[jar-proxy] Cache write error for ${key}: ${error instanceof Error ? error.message : error}`);
             }
-            void markJarReady(storage, key).catch(() => {});
+            // 写盘失败时仍可把已验证字节返回客户端，但不能标记 ready，
+            // 否则后续预取会误以为本地已有可用文件而跳过。
+            if (persisted) {
+              void markJarReady(storage, key).catch(() => {});
+            }
             console.log('[jar-proxy] Cached ' + key + '.jar (' + (bytes.byteLength / 1024).toFixed(1) + ' KB)');
             return new Response(bytes, { headers: cacheHeaders });
           }
@@ -4442,25 +4470,26 @@ export function createApp(deps: AppDeps): Hono {
       // 不能让“调度 Promise 已创建”冒充“任务已真正启动”。
       const result = await triggerRefresh();
       const normalized: AggregationTriggerResult = result ?? {
-        started: true,
+        started: false,
         running: false,
-        completed: true,
-        message: 'Refresh completed',
+        completed: false,
+        status: 'error',
+        message: 'Refresh trigger returned no result',
       };
-      if (normalized.skipped) {
+      if (normalized.status === 'skipped' || normalized.skipped) {
         return c.json({
           success: false,
           ...normalized,
           error: normalized.message || 'Aggregation is already running',
         }, 409);
       }
-      if (normalized.started && normalized.running) {
+      if (normalized.status === 'running' || (normalized.started && normalized.running)) {
         return c.json({
           success: true,
           ...normalized,
         }, 202);
       }
-      if (normalized.completed) {
+      if (normalized.status === 'completed' || normalized.completed) {
         return c.json({
           success: true,
           ...normalized,

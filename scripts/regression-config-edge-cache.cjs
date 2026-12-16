@@ -6,6 +6,7 @@ const root = path.resolve(__dirname, '..');
 const outDir = path.join(root, '.tmp-regression-build');
 fs.mkdirSync(outDir, { recursive: true });
 const outfile = path.join(outDir, 'config-edge-cache.cjs');
+const cfEntryOutfile = path.join(outDir, 'cf-entry.cjs');
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/config-edge-cache.ts')],
@@ -16,11 +17,21 @@ buildSync({
   outfile,
 });
 
+buildSync({
+  entryPoints: [path.join(root, 'src/cf-entry.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: cfEntryOutfile,
+});
+
 const {
   configEdgeCacheUrl,
   isConfigEdgeCacheableRequest,
   serveConfigWithEdgeCache,
 } = require(outfile);
+const cfWorker = require(cfEntryOutfile).default;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -196,6 +207,53 @@ async function flush(context) {
     );
     await flush(context);
     assert(calls === 3, 'non-matching If-None-Match must still be served from edge cache');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    const body = '{"sites":[{"key":"edge-hit"}]}';
+    const now = Date.now();
+    cache.entries.set('https://tvbox.176111.xyz/config-full.json', new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
+        ETag: '"edge-hit"',
+        Age: '336',
+        'Cache-Control': 'public, max-age=86430',
+        'X-TVBox-Origin-Cache-Control': 'public, max-age=30, stale-while-revalidate=60',
+        'X-TVBox-Edge-Cached-At': String(now),
+      },
+    }));
+    const originalCaches = global.caches;
+    try {
+      global.caches = { default: cache };
+      const env = {
+        get TVBOX_KV() {
+          throw new Error('KV must not be accessed on a Worker config cache HIT');
+        },
+      };
+      const response = await cfWorker.fetch(
+        new Request('https://tvbox.176111.xyz/config-full.json?client=1'),
+        env,
+        context,
+      );
+      assert(response.status === 200 && await response.text() === body,
+        'CF Worker must serve config directly from its edge cache');
+      assert(response.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+        'CF Worker cache HIT must restore the client cache-control header');
+      assert(response.headers.get('x-tvbox-edge-cached-at') === null
+        && response.headers.get('x-tvbox-origin-cache-control') === null
+        && response.headers.get('age') === null,
+      'CF Worker cache HIT must strip internal cache metadata and age');
+      await flush(context);
+      assert(context.tasks.length === 0,
+        'CF Worker fresh cache HIT must not schedule any compute or refresh work');
+    } finally {
+      if (originalCaches === undefined) delete global.caches;
+      else global.caches = originalCaches;
+    }
   }
 
   {

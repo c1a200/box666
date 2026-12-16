@@ -2,7 +2,9 @@ const crypto = require('crypto');
 const fs = require('fs');
 
 const DEFAULT_CONFIG_URLS = [
+  'https://box.176111.xyz/',
   'https://box.176111.xyz/config-full.json',
+  'https://tvbox.176111.xyz/',
   'https://tvbox.176111.xyz/config-full.json',
 ];
 const TVBOX_UA = 'okhttp/3.12.0';
@@ -10,6 +12,27 @@ const CONCURRENCY = 8;
 const REQUEST_TIMEOUT_MS = 6000;
 const LIVE_TIMEOUT_MS = 12000;
 const JAR_MAX_BYTES = 8 * 1024 * 1024;
+const PARSE_ERROR_PAGE_MARKERS = [
+  '江湖路远，后会无期',
+  '资源搜索 - 云解析',
+  '江湖路远 · 后会有期',
+  '禁用/关闭站点',
+  '网站建设中',
+  '域名出售',
+  'domain for sale',
+  '404 Not Found',
+  'Welcome to nginx',
+];
+
+function parseBodyInvalidReason(buffer) {
+  const text = Buffer.from(buffer).toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (!text) return 'empty body';
+  const lower = text.toLowerCase();
+  if (PARSE_ERROR_PAGE_MARKERS.some((marker) => lower.includes(marker.toLowerCase()))) {
+    return 'placeholder/error page';
+  }
+  return '';
+}
 
 function parseSpiderString(raw) {
   let value = String(raw || '').trim();
@@ -476,17 +499,22 @@ async function auditConfig({ label, config }, sharedCache) {
   });
 
   const parseResults = await mapLimit(parses, CONCURRENCY, async (parse) => {
-    const raw = String(parse.url || '').replace(/\?url=$/, '/');
+    const raw = String(parse.url || '');
     const cacheKey = `parse:${raw}`;
     if (sharedCache.has(cacheKey)) return { name: parse.name, url: parse.url, ...(await sharedCache.get(cacheKey)) };
     const pending = (async () => {
       const response = await fetchWithTimeout(raw);
+      const bodyReason = response.ok ? parseBodyInvalidReason(response.buffer) : '';
+      let reason = response.error || '';
+      if (!reason && !response.ok) reason = `HTTP ${response.status}`;
+      if (!reason && bodyReason) reason = bodyReason;
       return {
         status: response.status,
         bytes: response.buffer.length,
         elapsedMs: response.elapsedMs,
-        valid: response.ok && response.buffer.length > 0,
-        error: response.error || '',
+        valid: response.ok && !bodyReason,
+        reason,
+        error: reason,
       };
     })();
     sharedCache.set(cacheKey, pending);
@@ -586,7 +614,7 @@ function printReport(report) {
   const badParses = report.parseResults.filter((result) => !result.valid);
   console.log(`Parsers: ${report.parseResults.length - badParses.length}/${report.parseResults.length} reachable`);
   for (const result of badParses) {
-    console.log(`  - [${result.status}] ${result.name || '(unnamed)'} ${result.url}: ${result.error || `bytes=${result.bytes}`}`);
+    console.log(`  - [${result.status}] ${result.name || '(unnamed)'} ${result.url}: ${result.reason || result.error || `bytes=${result.bytes}`}`);
   }
 
   const badLives = report.liveResults.filter((result) => !result.valid);
