@@ -5,7 +5,7 @@
 // 不能把它直接当作客户端不可用。
 import type { Storage } from '../storage/interface';
 import type { TVBoxSite, SearchQualityEntry } from './types';
-import { parseSpiderString, getJarKeyForSite, loadJarReadyKeys } from './jar-proxy';
+import { parseSpiderString, getProxyJarKeyFromSpider, loadJarReadyKeys, lookupJarUrl } from './jar-proxy';
 
 export interface JarProbeResult {
   key: string;
@@ -26,14 +26,40 @@ const JAR_PROBE_MAX_BYTES = 8 * 1024 * 1024;
 const JAR_PROBE_CONCURRENCY = 3;
 const JAR_PROBE_CACHE_MS = 6 * 60 * 60 * 1000;
 
+function remoteJarCandidate(raw: string | undefined): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return null;
+  const parsed = parseSpiderString(trimmed);
+  if (!/^https?:\/\//i.test(parsed.url) && !/\/jar\/[^/?#;]+/i.test(parsed.url)) return null;
+  return trimmed;
+}
+
 function siteJarString(site: TVBoxSite, globalSpider?: string): string | null {
   const own = typeof site.jar === 'string' ? site.jar.trim() : '';
-  const ext = typeof site.ext === 'string' ? site.ext.trim() : '';
-  const raw = own || ext || globalSpider?.trim() || '';
-  if (!raw) return null;
-  const parsed = parseSpiderString(raw);
-  if (!/^https?:\/\//i.test(parsed.url)) return null;
-  return raw;
+  if (own) return remoteJarCandidate(own);
+  // ext 在 type=3 中常是 Base64/JSON 配置而不是 JAR 地址。只有远程 URL
+  // 才作为可探测的 JAR 来源；非 URL 的 ext 必须继续回退到全局 spider。
+  const ext = typeof site.ext === 'string' ? site.ext : undefined;
+  const extRemote = remoteJarCandidate(ext);
+  if (extRemote) return extRemote;
+  return remoteJarCandidate(globalSpider);
+}
+
+/**
+ * 聚合后的站点自有 jar 与全局 spider 都可能已被改写为
+ * {{BASE_URL}}/jar/<key>。探测前先通过 KV 映射还原为原始远程 URL，
+ * 否则这些站点会永远跳过 JAR 预检，或把代理地址误当上游地址。
+ */
+export async function resolveProbeJarSource(storage: Storage, source?: string): Promise<string | undefined> {
+  const trimmed = typeof source === 'string' ? source.trim() : '';
+  if (!trimmed) return undefined;
+  const parsed = parseSpiderString(trimmed);
+  if (/^https?:\/\//i.test(parsed.url)) return trimmed;
+  const key = getProxyJarKeyFromSpider(trimmed);
+  if (!key) return undefined;
+  const origin = await lookupJarUrl(key, storage);
+  if (!origin || !/^https?:\/\//i.test(origin)) return undefined;
+  return `${parsed.prefix}${origin}${parsed.md5 ? `;md5;${parsed.md5}` : ''}`;
 }
 
 function hasRemoteJar(site: TVBoxSite, globalSpider?: string): boolean {
@@ -127,7 +153,7 @@ async function fetchJarProbe(url: string, timeoutMs = JAR_PROBE_TIMEOUT_MS): Pro
 
 function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult | null {
   if (!entry || !entry.jarProbeResult) return null;
-  return { key: entry.key, siteKey: entry.key, result: entry.jarProbeResult, speedMs: entry.jarSpeedMs ?? null, httpStatus: entry.jarHttpStatus, bytes: entry.jarBytes, md5Verified: entry.jarMd5Verified, zipValid: entry.jarZipValid, cached: entry.jarCached };
+  return { key: entry.key, siteKey: entry.key, result: entry.jarProbeResult, speedMs: entry.jarSpeedMs ?? null, httpStatus: entry.jarHttpStatus, bytes: entry.jarBytes, md5Verified: entry.jarMd5Verified, zipValid: entry.jarZipValid, cached: entry.jarCached, probedAt: entry.jarProbedAt };
 }
 
 export function isRemoteJarSite(site: TVBoxSite, globalSpider?: string): boolean {
@@ -150,12 +176,20 @@ export async function probeJarHealth(
   let readyKeys = new Set<string>();
   try { readyKeys = await loadJarReadyKeys(storage); } catch {}
   const tasks: Array<{ site: TVBoxSite; url: string; key: string | null; raw: string; cached: boolean }> = [];
+  const resolvedSources = new Map<string, Promise<string | undefined>>();
   for (const site of sites) {
     if (!hasRemoteJar(site, globalSpider)) continue;
-    const raw = siteJarString(site, globalSpider);
+    const candidate = siteJarString(site, globalSpider);
+    if (!candidate) continue;
+    let resolved = resolvedSources.get(candidate);
+    if (!resolved) {
+      resolved = resolveProbeJarSource(storage, candidate);
+      resolvedSources.set(candidate, resolved);
+    }
+    const raw = await resolved;
     if (!raw) continue;
     const parsed = parseSpiderString(raw);
-    const key = getJarKeyForSite(site, globalSpider) || parsed.md5 || null;
+    const key = getProxyJarKeyFromSpider(candidate) || parsed.md5 || null;
     const cached = !!key && readyKeys.has(key);
     const previous = previousJarProbe(previousEntries.get(site.key));
     if (previous && cached) {
@@ -170,10 +204,18 @@ export async function probeJarHealth(
   }
 
   let cursor = 0;
+  // Multiple sites (for example csp_* entries backed by the global spider)
+  // can reference the same JAR URL. Download each URL once per probe round.
+  const fetchedByUrl = new Map<string, Promise<Awaited<ReturnType<typeof fetchJarProbe>>>>();
   const workers = Array.from({ length: Math.min(JAR_PROBE_CONCURRENCY, tasks.length) }, async () => {
     while (cursor < tasks.length) {
       const task = tasks[cursor++];
-      const probe = await fetchJarProbe(task.url);
+      let pending = fetchedByUrl.get(task.url);
+      if (!pending) {
+        pending = fetchJarProbe(task.url);
+        fetchedByUrl.set(task.url, pending);
+      }
+      const probe = await pending;
       const parsed = parseSpiderString(task.raw);
       const md5Ok = parsed.md5 && probe.bytes ? md5Hex(probe.bytes).toLowerCase() === parsed.md5.trim().toLowerCase() : undefined;
       const zipValid = probe.bytes ? isValidZip(probe.bytes) : undefined;
@@ -204,6 +246,7 @@ export function applyJarProbeToEntry(entry: SearchQualityEntry, probe: JarProbeR
   return {
     ...entry,
     jarProbeResult: probe.result,
+    jarProbedAt: probe.probedAt ?? entry.jarProbedAt,
     jarSpeedMs: probe.speedMs,
     jarHttpStatus: probe.httpStatus,
     jarBytes: probe.bytes,

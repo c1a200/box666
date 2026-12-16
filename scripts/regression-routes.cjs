@@ -108,6 +108,7 @@ const mergedConfig = {
       type: 3,
       api: 'csp_Plugin',
       searchable: 0,
+      jar: 'local-plugin.jar',
       ext: '{"site":"https://source.example/site"}',
     },
     {
@@ -718,6 +719,7 @@ async function readSites(response) {
           type: 3,
           api: 'csp_Local',
           searchable: 0,
+          jar: 'local-plugin.jar',
           ext: '{"local":true}',
         },
         {
@@ -830,6 +832,118 @@ async function readSites(response) {
     const noType3Body = await (await noType3.app.request('https://box.example/')).json();
     assert(!Object.prototype.hasOwnProperty.call(noType3Body, 'spider'),
       'config without any remaining type3 source must omit the unused global spider');
+  }
+
+  {
+    // CF publishes type=3 sites without an own JAR that inherit the global
+    // remote spider. They must share the small remote-plugin startup budget
+    // and must not be mistaken for local inline plugins.
+    const sharedSpider = 'https://source.example/shared-spider.jar';
+    const startupQuickLimit = process.env.PORT ? 32 : 20;
+    const sharedQuickSites = Array.from({ length: 5 }, (_, index) => ({
+      key: 'shared-quick-' + index,
+      name: '共享插件源 ' + index,
+      type: 3,
+      api: 'csp_SharedQuick' + index,
+      searchable: 1,
+      quickSearch: 1,
+      ...(index === 0 ? { ext: '欢视' } : {}),
+    }));
+    const ordinaryQuickSites = Array.from({ length: startupQuickLimit + 2 }, (_, index) => ({
+      key: 'shared-json-quick-' + index,
+      name: '普通快速源 ' + index,
+      type: 1,
+      api: 'https://normal.example/json/' + index,
+      searchable: 1,
+      quickSearch: 1,
+    }));
+    const sharedConfig = {
+      sites: [
+        ...sharedQuickSites,
+        ...ordinaryQuickSites,
+        {
+          key: 'shared-nonquick',
+          name: '共享非快速插件',
+          type: 3,
+          api: 'csp_SharedNonQuick',
+          searchable: 1,
+          quickSearch: 0,
+        },
+        {
+          key: 'shared-plugin',
+          name: '共享功能插件',
+          type: 3,
+          api: 'csp_SharedPlugin',
+          searchable: 0,
+        },
+        {
+          key: 'shared-pinned',
+          name: '共享置顶插件',
+          type: 3,
+          api: 'csp_SharedPinned',
+          searchable: 1,
+          quickSearch: 0,
+        },
+      ],
+      spider: sharedSpider,
+    };
+    const sharedQualityPool = {
+      updatedAt: new Date().toISOString(),
+      entries: [
+        ...sharedQuickSites.map((site, index) => ({
+          key: site.key,
+          name: site.name,
+          grade: 'excellent',
+          speedMs: 100 + index,
+          result: 'ok',
+          consecutiveFailures: 0,
+          ...(index < 2 ? { jarProbeResult: 'ok' } : {}),
+        })),
+        ...ordinaryQuickSites.map((site, index) => ({
+          key: site.key,
+          name: site.name,
+          grade: 'excellent',
+          speedMs: 200 + index,
+          result: 'ok',
+          consecutiveFailures: 0,
+        })),
+        { key: 'shared-nonquick', name: '共享非快速插件', grade: 'excellent', speedMs: 300, result: 'ok', consecutiveFailures: 0 },
+        { key: 'shared-pinned', name: '共享置顶插件', grade: 'excellent', speedMs: 300, result: 'ok', consecutiveFailures: 0 },
+      ],
+    };
+    const sharedQuota = {
+      startupMode: 'lean',
+      leanStartup: true,
+      maxParses: 3,
+      pinnedKeys: ['shared-pinned'],
+      quotaSchemaVersion: 10,
+    };
+    const sharedApp = makeApp({
+      mergedConfig: sharedConfig,
+      qualityPool: sharedQualityPool,
+      quota: sharedQuota,
+    });
+    const sharedRoot = await readConfig(await sharedApp.app.request('https://box.example/'));
+    const sharedSites = sharedRoot.sites;
+    const sharedKeys = new Set(sharedSites.map((site) => site.key));
+    const keptSharedQuick = sharedSites
+      .filter((site) => site.key.startsWith('shared-quick-'))
+      .map((site) => site.key);
+    assert(keptSharedQuick.join(',') === 'shared-quick-0,shared-quick-1,shared-quick-2',
+      'sites inheriting a remote global spider must share the remote type3 startup budget; got ' + keptSharedQuick.join(','));
+    assert(!sharedKeys.has('shared-nonquick'), 'lean startup must drop unpinned non-quick sites that inherit a remote global spider');
+    assert(!sharedKeys.has('shared-plugin'), 'lean startup must drop non-searchable sites that inherit a remote global spider');
+    assert(sharedKeys.has('shared-pinned'), 'pinned sites inheriting a remote global spider must be kept');
+    const sharedOrdinary = sharedSites.filter((site) => site.key.startsWith('shared-json-quick-'));
+    assert(sharedOrdinary.length === startupQuickLimit + 2, 'ordinary quick-search sources must not be dropped by the remote type3 budget');
+    assert(sharedOrdinary.filter((site) => site.quickSearch === 1).length === startupQuickLimit,
+      'inherited-spider type3 sources must not consume the ordinary quick-search budget');
+    assert(sharedRoot.spider === sharedSpider,
+      'a config with retained inherited-spider type3 sources must keep the global spider');
+    const sharedFull = await readConfig(await sharedApp.app.request('https://box.example/config-full.json'));
+    assert(sharedFull.sites.some((site) => site.key === 'shared-nonquick')
+      && sharedFull.sites.some((site) => site.key === 'shared-plugin'),
+      '/config-full.json must still expose the complete inherited-spider source set');
   }
 
   {
@@ -1363,8 +1477,12 @@ async function readSites(response) {
     const defaultSites = await readSites(await defaultApp.request('https://box.example/'));
     const defaultFallbacks = defaultSites.filter((site) => site.key.startsWith('source-extra-fallback-'));
     const allDefaultFallbacks = defaultSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
-    assert(defaultFallbacks.length === 6 && allDefaultFallbacks.length === 7,
-      'root default must include every untestable searchable JAR without an implicit cap: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    const fullConfigSites = await readSites(await defaultApp.request('https://box.example/config-full.json'));
+    const fullConfigFallbacks = fullConfigSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
+    assert(allDefaultFallbacks.length === 3,
+      'default root must apply the remote type3 startup budget to JAR sources inheriting the global spider: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    assert(fullConfigFallbacks.length === 7,
+      '/config-full.json must retain every untestable searchable JAR without an implicit cap: ' + fullConfigFallbacks.map((site) => site.key).join(','));
     assert(defaultSites.findIndex((site) => site.key === 'source-excellent')
       < defaultSites.findIndex((site) => site.key === defaultFallbacks[0].key),
     'server-verified sources must precede client-runtime fallbacks');
@@ -1408,6 +1526,7 @@ async function readSites(response) {
       mergedConfig: expandedMergedConfig,
       qualityPool: expandedQualityPool,
       distribution: explicitAll,
+      quota: { startupMode: 'full', leanStartup: false },
     });
     const allSites = await readSites(await allApp.request('https://box.example/auth/all-fallback/'));
     assert(allSites.filter((site) => site.key.startsWith('source-extra-fallback-')).length === 6,

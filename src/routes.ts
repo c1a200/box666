@@ -9,7 +9,7 @@ import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from '.
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, parseSpiderString } from './core/jar-proxy';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
 import { loadLiveDistribution, saveLiveDistribution, toLiveDistributionPolicy } from './core/live-distribution-store';
@@ -1066,17 +1066,29 @@ export function createApp(deps: AppDeps): Hono {
     const startupQuickLimit = quota.maxStartupQuickSearch ?? 0;
     const pins = mergeSourcePins(quota, authCode || {});
     const pinnedKeys = new Set([...pins.pinnedKeys, ...pins.categoryPinnedKeys]);
-    // type=3 的远程插件（含相对 /jar/ 路径与远程 JS API）会在客户端启动阶段
-    // 触发下载/初始化；本地内联 ext 的功能插件不在此列。
+    // type=3 的远程插件（含自有远程 JAR、继承全局远程 spider、相对 /jar/
+    // 路径与远程 JS API）会在客户端启动阶段触发下载/初始化；本地内联
+    // ext 或自有非远程 JAR 的功能插件不在此列。
+    const isRemotePluginUrl = (value: string): boolean => {
+      if (!value) return false;
+      const url = parseSpiderString(value).url;
+      return /^https?:\/\//i.test(url) || /\/jar\/[^/?#;]+/i.test(url);
+    };
+    const isRemoteJsApi = (value: string): boolean => {
+      if (!value) return false;
+      return /^https?:\/\//i.test(parseSpiderString(value).url);
+    };
+    const globalSpider = typeof parsed.spider === 'string' ? parsed.spider.trim() : '';
+    const globalSpiderRemote = isRemotePluginUrl(globalSpider);
     const isRemoteType3Plugin = (site: TVBoxSite): boolean => {
       if (site.type !== 3) return false;
       const jar = typeof site.jar === 'string' ? site.jar.trim() : '';
       const ext = typeof site.ext === 'string' ? site.ext.trim() : '';
       const api = typeof site.api === 'string' ? site.api.trim() : '';
-      return /^https?:\/\//i.test(jar)
-        || /\/jar\/[^/?#;]+/i.test(jar)
-        || /^https?:\/\//i.test(ext)
-        || /^https?:\/\//i.test(api);
+      return isRemotePluginUrl(jar)
+        || isRemoteJsApi(ext)
+        || isRemoteJsApi(api)
+        || (!jar && globalSpiderRemote);
     };
 
     let keptQuick = 0;
