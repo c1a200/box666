@@ -516,6 +516,47 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
       const loaded = await audit.loadConfig('https://config.example/retry.json');
       assert(loadCalls === 3 && loaded.loadAttempts === 3 && Array.isArray(loaded.config.sites),
         'audit config loading must retry transient failures');
+
+      const calls = new Map();
+      const transientThenOk = (key, body, delayMs = 0) => {
+        const count = (calls.get(key) || 0) + 1;
+        calls.set(key, count);
+        return new Promise((resolve) => setTimeout(() => resolve(
+          count === 1 ? new Response('busy', { status: 503 }) : new Response(body, { status: 200 }),
+        ), delayMs));
+      };
+      global.fetch = async (url) => {
+        const target = String(url);
+        if (target.startsWith('https://api.example/list')) {
+          return transientThenOk('api-list', JSON.stringify({ class: [{ type_id: 1 }], list: [{ vod_id: 1 }] }));
+        }
+        if (target.startsWith('https://api.example/videolist')) {
+          return transientThenOk('api-video', JSON.stringify({ list: [{ vod_id: 1 }] }));
+        }
+        if (target === 'https://parser.example/standalone') {
+          return transientThenOk('parser', '<rss version="2.0"></rss>');
+        }
+        if (target === 'https://live.example/list.txt') {
+          return transientThenOk('live', '央视,#genre#\nCCTV1,https://stream.example/1.m3u8');
+        }
+        throw new Error('unexpected audit URL: ' + target);
+      };
+      const retried = await audit.auditConfig({
+        label: 'retry-fixture',
+        config: {
+          sites: [{ key: 'api', name: 'API', type: 1, api: 'https://api.example/list' }],
+          parses: [{ name: 'parser', url: 'https://parser.example/standalone' }],
+          lives: [{ name: 'live', url: 'https://live.example/list.txt' }],
+        },
+      }, new Map());
+      assert(retried.apiResults[0].list.valid && retried.apiResults[0].videos.valid,
+        'standard API list and videolist checks must retry transient failures');
+      assert(retried.apiResults[0].listAttempts === 2 && retried.apiResults[0].videoAttempts === 1,
+        'standard API checks must report retry attempts');
+      assert(retried.parseResults[0].valid && retried.parseResults[0].attempts === 2,
+        'parser reachability check must retry transient failures');
+      assert(retried.liveResults[0].valid && retried.liveResults[0].attempts === 2,
+        'live source check must retry transient failures');
     } finally {
       global.fetch = originalFetch;
     }

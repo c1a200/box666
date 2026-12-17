@@ -435,17 +435,19 @@ async function auditConfig({ label, config }, sharedCache) {
     const cacheKey = `api:${entry.semanticKey}`;
     if (sharedCache.has(cacheKey)) return { ...entry, ...(await sharedCache.get(cacheKey)) };
     const pending = (async () => {
-      const listResponse = await fetchWithTimeout(probeUrl(entry.api, 'list'), { headers: entry.headers });
+      const listResponse = await fetchWithRetry(probeUrl(entry.api, 'list'), { headers: entry.headers }, REQUEST_TIMEOUT_MS, 2);
       const list = inspectMediaResponse(listResponse, 1);
       let videos = { valid: false, reason: 'not checked', items: 0, classes: 0 };
       let videoResponse;
       if (list.valid) {
-        videoResponse = await fetchWithTimeout(probeUrl(entry.api, 'videolist'), { headers: entry.headers });
+        videoResponse = await fetchWithRetry(probeUrl(entry.api, 'videolist'), { headers: entry.headers }, REQUEST_TIMEOUT_MS, 2);
         videos = inspectMediaResponse(videoResponse, 1);
       }
       return {
         status: listResponse.status || videoResponse?.status || 0,
         elapsedMs: listResponse.elapsedMs,
+        listAttempts: listResponse.attempts,
+        videoAttempts: videoResponse?.attempts || 0,
         list,
         videos,
       };
@@ -470,7 +472,7 @@ async function auditConfig({ label, config }, sharedCache) {
     const cacheKey = `jar:${entry.url}|${entry.md5 || ''}`;
     if (sharedCache.has(cacheKey)) return { ...entry, ...(await sharedCache.get(cacheKey)) };
     const pending = (async () => {
-      const response = await fetchWithTimeout(entry.url, {}, 10000);
+      const response = await fetchWithRetry(entry.url, {}, 10000, 2);
       const actualMd5 = response.buffer.length > 0
         ? crypto.createHash('md5').update(response.buffer).digest('hex')
         : null;
@@ -478,6 +480,7 @@ async function auditConfig({ label, config }, sharedCache) {
         status: response.status,
         bytes: response.buffer.length,
         elapsedMs: response.elapsedMs,
+        attempts: response.attempts,
         contentType: response.contentType,
         zipValid: inspectZip(response.buffer),
         md5Declared: entry.md5,
@@ -546,7 +549,7 @@ async function auditConfig({ label, config }, sharedCache) {
       };
     }
     const pending = (async () => {
-      const response = await fetchWithTimeout(raw);
+      const response = await fetchWithRetry(raw, {}, REQUEST_TIMEOUT_MS, 2);
       const bodyReason = response.ok ? parseBodyInvalidReason(response.buffer) : '';
       let reason = response.error || '';
       if (!reason && !response.ok) reason = `HTTP ${response.status}`;
@@ -555,6 +558,7 @@ async function auditConfig({ label, config }, sharedCache) {
         status: response.status,
         bytes: response.buffer.length,
         elapsedMs: response.elapsedMs,
+        attempts: response.attempts,
         valid: response.ok && !bodyReason,
         reason,
         error: reason,
@@ -568,13 +572,14 @@ async function auditConfig({ label, config }, sharedCache) {
     const cacheKey = `live:${live.url}`;
     if (sharedCache.has(cacheKey)) return { name: live.name, url: live.url, ...(await sharedCache.get(cacheKey)) };
     const pending = (async () => {
-      const response = await fetchWithTimeout(live.url, {}, LIVE_TIMEOUT_MS);
+      const response = await fetchWithRetry(live.url, {}, LIVE_TIMEOUT_MS, 2);
       const text = response.buffer.toString('utf8');
       const checked = isLiveTextValid(text);
       return {
         status: response.status,
         bytes: response.buffer.length,
         elapsedMs: response.elapsedMs,
+        attempts: response.attempts,
         contentType: response.contentType,
         groups: checked.groups,
         streamUrls: checked.urls,
@@ -714,6 +719,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  auditConfig,
   canonicalApi,
   buildSemanticSiteKey,
   headersForSite,
