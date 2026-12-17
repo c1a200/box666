@@ -219,6 +219,17 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_M
   }
 }
 
+async function fetchWithRetry(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS, attempts = 2) {
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    last = await fetchWithTimeout(url, options, timeoutMs);
+    if (last.ok) return { ...last, attempts: attempt };
+    const transient = last.status === 0 || last.status === 408 || last.status === 429 || last.status >= 500;
+    if (!transient || attempt === attempts) return { ...last, attempts: attempt };
+  }
+  return { ...last, attempts };
+}
+
 function inspectMediaResponse(response, type) {
   if (!response.ok) {
     return { valid: false, reason: response.error || `HTTP ${response.status}`, items: 0, classes: 0 };
@@ -334,9 +345,25 @@ async function mapLimit(items, limit, mapper) {
 
 async function loadConfig(source) {
   if (/^https?:\/\//i.test(source)) {
-    const response = await fetchWithTimeout(source, {}, 15000);
-    if (!response.ok) throw new Error(`${source}: ${response.error || `HTTP ${response.status}`}`);
-    return { label: source, config: JSON.parse(response.buffer.toString('utf8')) };
+    let lastError;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const response = await fetchWithTimeout(source, {}, 20000);
+      if (response.ok) {
+        try {
+          return {
+            label: source,
+            config: JSON.parse(response.buffer.toString('utf8')),
+            loadAttempts: attempt,
+          };
+        } catch (error) {
+          lastError = new Error(`${source}: invalid JSON (${error.message || error})`);
+        }
+      } else {
+        lastError = new Error(`${source}: ${response.error || `HTTP ${response.status}`}`);
+      }
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+    }
+    throw lastError;
   }
   return {
     label: source,
@@ -474,7 +501,7 @@ async function auditConfig({ label, config }, sharedCache) {
     const cacheKey = `ext:${url}`;
     if (sharedCache.has(cacheKey)) return { url, owners, ...(await sharedCache.get(cacheKey)) };
     const pending = (async () => {
-      const response = await fetchWithTimeout(url);
+      const response = await fetchWithRetry(url, {}, 8000, 2);
       const text = response.buffer.toString('utf8').trim();
       let jsonValid = null;
       if (/\.json(?:$|[?#])/i.test(url)) {
@@ -491,6 +518,7 @@ async function auditConfig({ label, config }, sharedCache) {
         elapsedMs: response.elapsedMs,
         contentType: response.contentType,
         jsonValid,
+        attempts: response.attempts,
         error: response.error || '',
       };
     })();
@@ -500,8 +528,23 @@ async function auditConfig({ label, config }, sharedCache) {
 
   const parseResults = await mapLimit(parses, CONCURRENCY, async (parse) => {
     const raw = String(parse.url || '');
+    const isGenericProxy = isGenericParserUrl(raw);
     const cacheKey = `parse:${raw}`;
-    if (sharedCache.has(cacheKey)) return { name: parse.name, url: parse.url, ...(await sharedCache.get(cacheKey)) };
+    if (sharedCache.has(cacheKey)) return { name: parse.name, url: parse.url, generic: isGenericProxy, ...(await sharedCache.get(cacheKey)) };
+    if (isGenericProxy) {
+      return {
+        name: parse.name,
+        url: parse.url,
+        generic: true,
+        status: 0,
+        bytes: 0,
+        elapsedMs: 0,
+        valid: true,
+        skipped: true,
+        reason: 'generic ?url= parser is client-dispatched',
+        error: '',
+      };
+    }
     const pending = (async () => {
       const response = await fetchWithTimeout(raw);
       const bodyReason = response.ok ? parseBodyInvalidReason(response.buffer) : '';
@@ -518,7 +561,7 @@ async function auditConfig({ label, config }, sharedCache) {
       };
     })();
     sharedCache.set(cacheKey, pending);
-    return { name: parse.name, url: parse.url, ...(await pending) };
+    return { name: parse.name, url: parse.url, generic: false, ...(await pending) };
   });
 
   const liveResults = await mapLimit(lives, 3, async (live) => {
@@ -562,6 +605,15 @@ async function auditConfig({ label, config }, sharedCache) {
     parseResults,
     liveResults,
   };
+}
+
+function isGenericParserUrl(raw) {
+  const text = String(raw || '');
+  try {
+    return new URL(text, 'https://parse.invalid').searchParams.has('url');
+  } catch {
+    return /[?&]url(?:=|&|#|$)/i.test(text);
+  }
 }
 
 function printReport(report) {
@@ -612,7 +664,9 @@ function printReport(report) {
   }
 
   const badParses = report.parseResults.filter((result) => !result.valid);
-  console.log(`Parsers: ${report.parseResults.length - badParses.length}/${report.parseResults.length} reachable`);
+  const skippedParses = report.parseResults.filter((result) => result.skipped).length;
+  const checkedParses = report.parseResults.length - skippedParses;
+  console.log(`Parsers: ${checkedParses - badParses.length}/${checkedParses} reachable` + (skippedParses > 0 ? ` (${skippedParses} generic skipped)` : ''));
   for (const result of badParses) {
     console.log(`  - [${result.status}] ${result.name || '(unnamed)'} ${result.url}: ${result.reason || result.error || `bytes=${result.bytes}`}`);
   }
@@ -631,7 +685,7 @@ async function main() {
   const args = process.argv.slice(2).filter((arg) => arg !== '--');
   const sources = args.length > 0 ? args : DEFAULT_CONFIG_URLS;
   const sharedCache = new Map();
-  const loaded = await Promise.all(sources.map(loadConfig));
+  const loaded = await mapLimit(sources, 2, loadConfig);
   const reports = await mapLimit(loaded, 2, (config) => auditConfig(config, sharedCache));
   for (const report of reports) printReport(report);
 
@@ -646,7 +700,7 @@ async function main() {
     + report.extResults.filter((result) => (
       result.status < 200 || result.status >= 300 || result.bytes === 0 || result.jsonValid === false
     )).length
-    + report.parseResults.filter((result) => !result.valid).length
+    + report.parseResults.filter((result) => !result.valid && !result.skipped).length
     + report.liveResults.filter((result) => !result.valid).length
   ), 0);
   if (totalFailures > 0) process.exitCode = 1;
@@ -663,4 +717,8 @@ module.exports = {
   canonicalApi,
   buildSemanticSiteKey,
   headersForSite,
+  loadConfig,
+  inspectMediaResponse,
+  collectRemoteExtUrls,
+  isGenericParserUrl,
 };

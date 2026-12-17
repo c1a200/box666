@@ -32,6 +32,7 @@ import { deduplicateSimilarNames } from './core/dedup';
 import { logger } from './core/logger';
 import { clearDirtyMarker } from './core/dirty-marker';
 import { loadQualityPool, runQualityGrading } from './core/quality';
+import { filterInvalidRemoteJsonExtSites } from './core/ext-health';
 import type { NameTransformConfig, EdgeProxyConfig } from './core/types';
 
 function publicSites<T extends { __upstreamNames?: string[] }>(sites: T[]): T[] {
@@ -310,6 +311,18 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   logger.info('aggregation', 'Step 4.6: Cleaning invalid entries...');
   merged = cleanEmptyEntries(merged);
   merged = cleanLocalRefs(merged);
+
+  // Step 4.7: 明确破损的远程 JSON 扩展不能交给客户端。仅剔除 404/410、
+  // 空正文或无法解析为 JSON 的入口；超时、鉴权与 5xx 仍保留给客户端回退验证。
+  if (merged.sites && merged.sites.length > 0) {
+    const jsonExtResult = await filterInvalidRemoteJsonExtSites(merged.sites);
+    merged.sites = jsonExtResult.sites;
+    logger.infoFields('aggregation', 'remote-json-ext-probe', {
+      urls: jsonExtResult.probes.length,
+      invalidUrls: jsonExtResult.probes.filter((probe) => probe.hardInvalid).length,
+      removedSites: jsonExtResult.invalidSiteKeys.size,
+    });
+  }
 
   // JS HTTP 入口不再提前排除：它们可复用站点 HTTP 探针做质量排序，
   // 最终脚本执行仍由客户端完成。

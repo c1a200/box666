@@ -295,9 +295,55 @@ async function readSites(response) {
     const keys = sites.map((site) => site.key);
     assert(!keys.includes('source-client-fallback'), 'root link must not proactively send unpinned remote type3 fallback sources');
     assert(keys.includes('source-plugin'), 'root link must keep non-searchable local plugins');
-    assert(keys.includes('source-timeout'), 'root link must retain timeout sources as low-priority fallback candidates');
+    assert(!keys.includes('source-timeout'), 'default root link must not spend startup budget on an unverified timeout source');
     assert(keys.indexOf('source-excellent') < keys.indexOf('source-good'), 'root link must preserve the quality-pool order');
-    assert(keys.indexOf('source-good') < keys.indexOf('source-timeout'), 'healthy sources must rank before timeout fallback sources');
+    const fullKeys = (await readSites(await app.request('https://box.example/config-full.json'))).map((site) => site.key);
+    assert(fullKeys.includes('source-timeout'), '/config-full.json must retain timeout sources as fallback candidates');
+    const pinnedSites = await readSites(await makeApp({
+      quota: { startupMode: 'lean', leanStartup: true, pinnedKeys: ['source-timeout'], quotaSchemaVersion: 10 },
+    }).app.request('https://box.example/'));
+    assert(pinnedSites.some((site) => site.key === 'source-timeout'), 'explicitly pinned timeout sources must remain in the root config');
+  }
+
+  {
+    const sparseMerged = {
+      sites: Array.from({ length: 3 }, (_, index) => ({
+        key: 'sparse-timeout-' + index,
+        name: '超时备用 ' + index,
+        type: 1,
+        api: 'https://source.example/sparse-timeout-' + index,
+        searchable: 1,
+      })).concat({
+        key: 'sparse-healthy',
+        name: '唯一健康源',
+        type: 1,
+        api: 'https://source.example/sparse-healthy',
+        searchable: 1,
+      }),
+      lives: [],
+    };
+    const sparsePool = {
+      updatedAt: new Date().toISOString(),
+      entries: sparseMerged.sites.map((site) => ({
+        key: site.key,
+        name: site.name,
+        grade: site.key === 'sparse-healthy' ? 'good' : 'timeout',
+        speedMs: site.key === 'sparse-healthy' ? 1200 : null,
+        result: site.key === 'sparse-healthy' ? 'ok' : 'timeout',
+        consecutiveFailures: site.key === 'sparse-healthy' ? 0 : 1,
+      })),
+    };
+    const { app: sparseApp } = makeApp({
+      mergedConfig: sparseMerged,
+      qualityPool: sparsePool,
+      quota: { startupMode: 'lean', leanStartup: true, maxStartupQuickSearch: 20, quotaSchemaVersion: 10 },
+    });
+    const sparseRoot = await readSites(await sparseApp.request('https://box.example/'));
+    assert(sparseRoot.map((site) => site.key).join(',') === 'sparse-healthy',
+      'healthy root sources below the startup budget must stay below budget instead of backfilling timeout entries');
+    const sparseFull = await readSites(await sparseApp.request('https://box.example/config-full.json'));
+    assert(sparseFull.filter((site) => site.key.startsWith('sparse-timeout-')).length === 3,
+      '/config-full.json must preserve all timeout fallbacks when the healthy pool is sparse');
   }
 
   {

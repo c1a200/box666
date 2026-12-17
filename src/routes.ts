@@ -36,6 +36,7 @@ import {
   qualityScoreForEntry,
   DEFAULT_CLIENT_FALLBACK_LIMIT,
   getQualityPoolHealth,
+  isServerVerifiedGrade,
 } from './core/quality';
 import { loadClientDistribution, saveClientDistribution, findClientAuthCode, normalizeClientDistributionConfig, createClientAuthCode } from './core/client-auth-store';
 import { mergeSourcePins, reconcileSourcePins, type SourcePinScopes } from './core/source-pins';
@@ -1220,11 +1221,21 @@ export function createApp(deps: AppDeps): Hono {
       });
     } else {
       const jarProbeOkKeys = new Set<string>();
+      const serverVerifiedKeys = new Set<string>();
       const startupQualityOrder = new Map<string, number>();
       for (const [index, entry] of (qualityPool?.entries || []).entries()) {
         if (entry.jarProbeResult === 'ok') jarProbeOkKeys.add(entry.key);
+        if (isServerVerifiedGrade(entry.grade)) serverVerifiedKeys.add(entry.key);
         if (!startupQualityOrder.has(entry.key)) startupQualityOrder.set(entry.key, index);
       }
+      // Only the default root entry tightens its startup quality bar. Explicit
+      // auth policies and full config snapshots keep timeout/transient fallbacks,
+      // and an unavailable/expired pool keeps the old unfiltered behavior so a
+      // first boot cannot serve an empty config.
+      const qualityHealth = getQualityPoolHealth(qualityPool);
+      const rootStrictHealthy = !authCode
+        && (qualityHealth.state === 'fresh' || qualityHealth.state === 'stale')
+        && startupQualityOrder.size > 0;
       // Category selection may have regrouped sites by source type. Restore the
       // global quality-pool order before spending the startup budget.
       const byStartupQuality = (sites: TVBoxSite[]): TVBoxSite[] => {
@@ -1244,6 +1255,7 @@ export function createApp(deps: AppDeps): Hono {
           && site.quickSearch !== 0
           && !pinnedKeys.has(site.key)
           && !(site.type === 3 && isRemoteType3Plugin(site))
+          && (!rootStrictHealthy || serverVerifiedKeys.has(site.key))
         )),
       );
       const allowedOrdinaryQuickKeys = new Set(
