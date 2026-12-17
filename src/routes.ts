@@ -3056,7 +3056,7 @@ export function createApp(deps: AppDeps): Hono {
         const headers = new Headers(cached.headers);
         headers.delete('content-length');
         headers.delete('content-encoding');
-        headers.set('Cache-Control', 'no-store');
+        headers.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
         headers.set('X-Live-Source-Cache', 'hit');
         // 缓存内容始终是已筛选文本；鉴权前缀只在返回客户端的最后一步添加。
         return new Response(applyAuthPrefixToProxyUrls(cachedText, authContext), { status: 200, headers });
@@ -3136,7 +3136,7 @@ export function createApp(deps: AppDeps): Hono {
         c.executionCtx.waitUntil(cache.put(cacheKey, cacheable.clone()));
       }
       const headers = new Headers(cacheable.headers);
-      headers.set('Cache-Control', 'no-store');
+      headers.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
       headers.set('X-Live-Source-Cache', 'miss');
       return new Response(applyAuthPrefixToProxyUrls(verifiedText, authContext), {
         status: 200,

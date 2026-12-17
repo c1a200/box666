@@ -491,6 +491,7 @@ export default {
       request,
       ctx,
       (requestOverride = request) => getApp().fetch(requestOverride, env, ctx),
+      { cacheLiveSourceEntries: true },
     );
   },
 
