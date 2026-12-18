@@ -246,7 +246,7 @@ async function flush(context) {
     const context = createContext();
     const body = '{"sites":[{"key":"edge-hit"}]}';
     const now = Date.now();
-    cache.entries.set(configCacheKey('https://tvbox.176111.xyz/config-full.json'), new Response(body, {
+    cache.entries.set(configCacheKey('https://tvbox.example/config-full.json'), new Response(body, {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
@@ -267,7 +267,7 @@ async function flush(context) {
         },
       };
       const response = await cfWorker.fetch(
-        new Request('https://tvbox.176111.xyz/config-full.json?client=1'),
+        new Request('https://tvbox.example/config-full.json?client=1'),
         env,
         context,
       );
@@ -756,7 +756,7 @@ async function flush(context) {
     const cache = new MemoryEdgeCache();
     const context = createContext();
     const now = Date.now();
-    const legacyUrl = 'https://tvbox.176111.xyz/config-full.json';
+    const legacyUrl = 'https://tvbox.example/config-full.json';
     const legacyBody = configJson('legacy-poison');
     cache.entries.set(legacyUrl, new Response(legacyBody, {
       status: 200,
@@ -782,7 +782,7 @@ async function flush(context) {
         },
       };
       const response = await cfWorker.fetch(
-        new Request('https://tvbox.176111.xyz/config-full.json'),
+        new Request('https://tvbox.example/config-full.json'),
         env,
         context,
       );
@@ -800,7 +800,7 @@ async function flush(context) {
     const context = createContext();
     const now = Date.now();
     cache.entries.set(
-      configCacheKey('https://tvbox.176111.xyz/config-full.json'),
+      configCacheKey('https://tvbox.example/config-full.json'),
       new Response('{"sites":[]}', {
         status: 200,
         headers: {
@@ -812,7 +812,7 @@ async function flush(context) {
     );
     let calls = 0;
     const recovered = await serveConfigWithEdgeCache(
-      new Request('https://tvbox.176111.xyz/config-full.json'),
+      new Request('https://tvbox.example/config-full.json'),
       context,
       async () => {
         calls++;
@@ -823,7 +823,7 @@ async function flush(context) {
     assert(calls === 1 && await recovered.text() === configJson('recovered-from-empty'),
       'a fresh cached empty-sites response must be discarded and recomputed');
     await flush(context);
-    assert(cache.entries.has(configCacheKey('https://tvbox.176111.xyz/config-full.json')),
+    assert(cache.entries.has(configCacheKey('https://tvbox.example/config-full.json')),
       'recomputed config must replace a cached empty-sites response');
   }
 
@@ -1109,7 +1109,7 @@ async function flush(context) {
     const context = createContext();
     const now = Date.now();
     const body = '央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u\n';
-    const hitUrl = 'https://tvbox.176111.xyz/live/abc123';
+    const hitUrl = 'https://tvbox.example/live/abc123';
     cache.entries.set(configCacheKey(hitUrl), new Response(body, {
       status: 200,
       headers: {

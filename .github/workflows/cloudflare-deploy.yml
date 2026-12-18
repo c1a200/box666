@@ -9,6 +9,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - "wrangler.toml"
+      - "wrangler.render-proxy.toml"
       - ".github/workflows/cloudflare-deploy.yml"
   workflow_dispatch:
 
@@ -38,7 +39,26 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Check optional Render proxy upstream
+        id: render-proxy
+        env:
+          RENDER_UPSTREAM_ORIGIN: ${{ secrets.RENDER_UPSTREAM_ORIGIN }}
+        run: |
+          if [ -n "$RENDER_UPSTREAM_ORIGIN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Deploy to Cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: npm run deploy
+
+      - name: Deploy Render edge proxy to Cloudflare
+        if: steps.render-proxy.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          RENDER_UPSTREAM_ORIGIN: ${{ secrets.RENDER_UPSTREAM_ORIGIN }}
+          TVGATE_UPSTREAM_ORIGIN: ${{ secrets.TVGATE_UPSTREAM_ORIGIN }}
+        run: npm run deploy:render-proxy

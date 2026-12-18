@@ -1,0 +1,14 @@
+name = "tvbox-render-proxy"
+main = "src/cf-render-proxy-entry.ts"
+compatibility_date = "2024-12-30"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+# 只负责把绑定到这个 Worker 的公开域名转发到 Render，并把 Render 缓存放在边缘。
+# 公开域名在 Cloudflare 的 Custom Domain / Route 绑定中管理，不在仓库登记。
+# 上游地址由部署命令或 GitHub Actions 的 secrets 注入。
+
+[triggers]
+crons = [
+  "*/5 * * * *"   # 每 5 分钟保活 Render，避免免费实例休眠导致下载冷启动
+]

@@ -36,6 +36,6 @@ __pycache__/
 androguard.db
 pycopy.exe
 tmp.patch
-box.176111.xyz*.json
-tvbox.176111.xyz*.json
+box.example*.json
+tvbox.example*.json
 

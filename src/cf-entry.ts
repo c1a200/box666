@@ -11,12 +11,6 @@ import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
 import { serveConfigWithEdgeCache } from './core/config-edge-cache';
-import {
-  handleRenderEdgeRequest,
-  isRenderEdgeRequest,
-  warmRenderUpstream,
-  warmTvgateUpstream,
-} from './core/render-edge-proxy';
 import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
 import { currentAggregationPhase } from './core/logger';
 import {
@@ -41,7 +35,6 @@ interface CfEnv {
   FETCH_TIMEOUT_MS?: string;
   SPEED_TEST_CONCURRENCY?: string;
   SPEED_TEST_BUDGET_MS?: string;
-  WORKER_BASE_URL?: string;
   QUALITY_TIMEZONE?: string;
 }
 
@@ -75,6 +68,8 @@ function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'
 
 function buildConfig(env: CfEnv): AppConfig {
   return {
+    platform: 'cf',
+    baseUrlMode: 'request',
     adminToken: env.ADMIN_TOKEN,
     refreshToken: env.REFRESH_TOKEN,
     speedTimeoutMs: parseInt(env.SPEED_TIMEOUT_MS || '') || DEFAULT_SPEED_TIMEOUT_MS,
@@ -82,13 +77,11 @@ function buildConfig(env: CfEnv): AppConfig {
     fetchTimeoutMs: parseInt(env.FETCH_TIMEOUT_MS || '') || DEFAULT_FETCH_TIMEOUT_MS,
     speedTestConcurrency: parseInt(env.SPEED_TEST_CONCURRENCY || '') || DEFAULT_SPEED_TEST_CONCURRENCY,
     speedTestBudgetMs: parseInt(env.SPEED_TEST_BUDGET_MS || '') || DEFAULT_SPEED_TEST_BUDGET_MS,
-    workerBaseUrl: env.WORKER_BASE_URL || undefined,
     qualityTimezone: env.QUALITY_TIMEZONE || 'Asia/Shanghai',
   };
 }
 
 const QUALITY_CHUNK_SIZE = 40;
-const RENDER_SERVICE_WARMUP_CRON = '*/5 * * * *';
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -438,10 +431,6 @@ async function runQualityChunkWithStatus(storage: Storage, requestedMode?: Searc
 }
 export default {
   async fetch(request: Request, env: CfEnv, ctx: ExecutionContext): Promise<Response> {
-    if (isRenderEdgeRequest(request)) {
-      return handleRenderEdgeRequest(request, ctx);
-    }
-
     let app: ReturnType<typeof createApp> | null = null;
     function getApp(): ReturnType<typeof createApp> {
       if (app) return app;
@@ -496,19 +485,6 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
-    if (event.cron === RENDER_SERVICE_WARMUP_CRON) {
-      // 主站和网关分别保活，任一服务异常都不能阻断另一个服务的唤醒。
-      const [renderReady, gatewayReady] = await Promise.all([
-        warmRenderUpstream(),
-        warmTvgateUpstream(),
-      ]);
-      if (!renderReady) console.warn('[scheduled] Render origin warmup failed');
-      if (!gatewayReady) console.warn('[scheduled] Render gateway warmup failed');
-      // 顺带清理已超过心跳阈值的 running 状态，避免异常实例留下的状态长期阻塞刷新。
-      await readAggregationStatus(createCachedStorage(env)).catch(() => undefined);
-      return;
-    }
-
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 

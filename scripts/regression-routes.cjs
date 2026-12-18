@@ -262,7 +262,8 @@ function makeApp(overrides = {}) {
   }, overrides.storageOptions);
   const config = {
     adminToken: 'test-token',
-    workerBaseUrl: 'https://box.example',
+    platform: 'cf',
+    baseUrlMode: 'request',
     localBaseUrl: '',
     ...overrides.config,
   };
@@ -355,18 +356,97 @@ async function readSites(response) {
     assert(tracked.storage.maxPending >= 8,
       'root config cold path must prefetch independent KV reads concurrently; maxPending=' + tracked.storage.maxPending);
     assert(!tracked.storage.readKeys.includes('smart_base_url_enabled'),
-      'configured workerBaseUrl must not read smart base URL KV');
+      'CF request mode must not read smart base URL KV');
 
     const renderTracked = makeApp({
       storageClass: TrackingBatchStorage,
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const renderResponse = await renderTracked.app.request('https://render.example/');
     assert(renderResponse.status === 200, 'tracked Render-like root config should return 200');
     assert(renderTracked.storage.batches <= 2,
       'Render-like root config must finish in at most two KV batches; got ' + renderTracked.storage.batches);
-    assert(renderTracked.storage.readKeys.includes('smart_base_url_enabled'),
-      'Render-like root config should prefetch the smart base URL switch');
+    assert(!renderTracked.storage.readKeys.includes('smart_base_url_enabled'),
+      'Render request mode must not read smart base URL KV');
+
+    const localTracked = makeApp({
+      storageClass: TrackingBatchStorage,
+      config: { platform: 'node', baseUrlMode: 'local', localBaseUrl: 'https://local.example' },
+    });
+    const localResponse = await localTracked.app.request('https://local.example/');
+    assert(localResponse.status === 200, 'tracked local root config should return 200');
+    assert(localTracked.storage.readKeys.includes('smart_base_url_enabled'),
+      'local mode must still prefetch the smart base URL switch');
+  }
+
+  {
+    const placeholderConfig = {
+      ...mergedConfig,
+      sites: mergedConfig.sites.map((site, index) => index === 0
+        ? {
+            ...site,
+            api: '{{BASE_URL}}/api/prefixed',
+            ext: '{"image":"%7B%7BBASE_URL%7D%7D/img/demo.png"}',
+          }
+        : site),
+    };
+    const config = makeApp({
+      mergedConfig: placeholderConfig,
+      mergedConfigFull: placeholderConfig,
+    });
+    const rootA = await config.app.request('https://edge-a.example/');
+    const rootB = await config.app.request('https://edge-b.example/');
+    const bodyA = JSON.stringify(await rootA.json());
+    const bodyB = JSON.stringify(await rootB.json());
+    assert(bodyA.includes('https://edge-a.example/'), 'CF must generate links for the request host');
+    assert(!bodyA.includes('https://edge-b.example'), 'CF response must not reuse another host');
+    assert(bodyB.includes('https://edge-b.example/'), 'CF must adapt links for a second bound host');
+    assert(bodyA.includes('https://edge-a.example/api/prefixed'),
+      'CF response must expand raw BASE_URL placeholders');
+    assert(bodyA.includes('https://edge-a.example/img/demo.png'),
+      'CF response must expand URL-encoded BASE_URL placeholders');
+    assert(bodyB.includes('https://edge-b.example/api/prefixed'),
+      'second bound host must receive its own expanded raw placeholder');
+    assert(bodyB.includes('https://edge-b.example/img/demo.png'),
+      'second bound host must receive its own expanded encoded placeholder');
+    assert(!bodyA.includes('{{BASE_URL}}') && !bodyA.includes('%7B%7BBASE_URL%7D%7D')
+      && !/%7b%7bbase_url%7d%7d/i.test(bodyA),
+    'CF response must resolve raw and encoded base URL placeholders');
+
+    const spoofed = await config.app.request('https://edge-a.example/', {
+      headers: { 'X-Forwarded-Host': 'attacker.example', 'X-Forwarded-Proto': 'http' },
+    });
+    const spoofedBody = JSON.stringify(await spoofed.json());
+    assert(spoofedBody.includes('https://edge-a.example/'), 'CF must ignore spoofed forwarding headers');
+    assert(!spoofedBody.includes('attacker.example'), 'CF must never reflect X-Forwarded-Host');
+
+    const render = makeApp({
+      config: { platform: 'node', baseUrlMode: 'request' },
+      mergedConfig: placeholderConfig,
+      mergedConfigFull: placeholderConfig,
+    });
+    const renderForwarded = await render.app.request('https://render.internal/', {
+      headers: { 'X-Forwarded-Host': 'public-one.example', 'X-Forwarded-Proto': 'https' },
+    });
+    const renderForwardedBody = JSON.stringify(await renderForwarded.json());
+    assert(renderForwardedBody.includes('https://public-one.example/'),
+      'Render must use a valid forwarded public host and scheme');
+
+    for (const badHost of ['one.example, two.example', 'bad.example/path', 'https://bad.example']) {
+      const fallback = await render.app.request('https://render.internal/', {
+        headers: { 'X-Forwarded-Host': badHost, 'X-Forwarded-Proto': 'https' },
+      });
+      const fallbackBody = JSON.stringify(await fallback.json());
+      assert(fallbackBody.includes('https://render.internal/'),
+        'Render must fall back to the request URL for an invalid forwarded host');
+      assert(!fallbackBody.includes(badHost), 'Render must not reflect an invalid forwarded host');
+    }
+    const badProto = await render.app.request('https://render.internal/', {
+      headers: { 'X-Forwarded-Host': 'public-one.example', 'X-Forwarded-Proto': 'javascript' },
+    });
+    const badProtoBody = JSON.stringify(await badProto.json());
+    assert(badProtoBody.includes('https://public-one.example/'),
+      'Render must fall back to the request scheme for an invalid forwarded proto');
   }
 
   {
@@ -1766,7 +1846,7 @@ async function readSites(response) {
         'https://live.example/cctv-tcp.m3u': { speedMs: 20, probedAt: '2026-11-03T00:00:00.000Z', kind: 'tcp', probeVersion: CURRENT_PROBE_VERSION },
         'https://live.example/cctv-backup.m3u': { speedMs: 60, probedAt: '2026-11-03T00:00:00.000Z', kind: 'm3u8', verification: 'manifest', probeVersion: CURRENT_PROBE_VERSION },
       },
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const renderSeparatedRoot = await (await renderSeparated.app.request('https://render.example/')).json();
     assert(renderSeparatedRoot.lives.length === 2, 'render separated root must deliver every /live/<key> entry');
@@ -1803,7 +1883,7 @@ async function readSites(response) {
       liveProxyManifest: manifest,
       channelCandidateUrls: modeCandidatePool,
       channelSpeedMap: modeChannelSpeedMap,
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const renderMergedRebuild = await renderMerged.app.request('https://render.example/admin/live-distribution', {
       method: 'PUT',
@@ -1881,7 +1961,7 @@ async function readSites(response) {
       liveProxyManifest: coldStartManifest,
       channelCandidateUrls: coldStartCandidatePool,
       channelSpeedMap: coldStartSpeedMap,
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const coldResponse = await coldStart.app.request('https://render.example/live');
     const coldText = await coldResponse.text();
@@ -1940,7 +2020,7 @@ async function readSites(response) {
         attachToRoot: true,
         attachToAuth: true,
       },
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const staleTxt = '央视,#genre#\nCCTV-1,' + duplicateUrls.join('#');
     await duplicateChannelLive.storage.put('live_merged_txt', staleTxt);
@@ -1983,7 +2063,7 @@ async function readSites(response) {
       mergedConfig: { sites: mergedConfig.sites, lives: [] },
       liveMergeMode: 'separated',
       liveProxyManifest: noTextManifest,
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const noTextRoot = await (await noText.app.request('https://render.example/')).json();
     assert(noTextRoot.lives.length === 0, 'manifest entry without prebuilt text must not be delivered');
@@ -2007,7 +2087,7 @@ async function readSites(response) {
         maxSources: -1,
         bucketLimits: { cctv: 1, satellite: 0, local: 0, variety: 0, special: 0, ipv6: 0, other: 0 },
       },
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
     });
     const restrictedResponse = await coldRestricted.app.request('https://render.example/auth/code-a/live');
     const restrictedText = await restrictedResponse.text();
@@ -2040,7 +2120,7 @@ async function readSites(response) {
     const renderColdLive = makeApp({
       mergedConfig: { sites: mergedConfig.sites, lives: [] },
       liveMergeMode: 'merged',
-      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      config: { platform: 'node', baseUrlMode: 'request' },
       deps: {
         triggerLiveRebuild: async (reason) => {
           renderRebuildReasons.push(reason);
@@ -2074,7 +2154,7 @@ async function readSites(response) {
 
   {
     const { app } = makeApp({
-      config: { workerBaseUrl: '', localBaseUrl: 'https://local.example' },
+      config: { platform: 'node', baseUrlMode: 'local', localBaseUrl: 'https://local.example' },
     });
     const rootResponse = await app.request('https://local.example/');
     assert(rootResponse.status === 200, 'local base URL should serve root when worker base URL is empty');
@@ -3179,7 +3259,7 @@ async function readSites(response) {
     };
     try {
       const node = makeApp({
-        config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+        config: { platform: 'node', baseUrlMode: 'request' },
         storageSeed: {
           ['jar:' + nodeBadKey]: 'https://origin.example/' + nodeBadKey + '.jar',
           ['jar:' + nodeGoodKey]: nodeGoodUrl,
@@ -3219,7 +3299,7 @@ async function readSites(response) {
     global.fetch = async () => new Response(emptyZip, { status: 200 });
     try {
       const blocked = makeApp({
-        config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+        config: { platform: 'node', baseUrlMode: 'request' },
         storageSeed: {
           ['jar:' + nodeOrderKey]: 'https://origin.example/' + nodeOrderKey + '.jar',
         },

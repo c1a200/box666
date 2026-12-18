@@ -2,7 +2,7 @@
 
 将多个 TVBox 配置源合并成一个稳定的聚合地址。自动测速筛选、站点级去重、Spider JAR 智能分配。
 
-支持三种部署方式：**Cloudflare Worker**（免费）、**Docker**（一行命令）、**本地运行**（一键脚本）。
+支持 **Cloudflare Worker**（免费）、**Render / Node.js**、**Docker**（一行命令）和**本地运行**（一键脚本）。
 
 ## 功能
 
@@ -146,12 +146,36 @@ echo "your-admin-password" | npx wrangler secret put ADMIN_TOKEN
 npm run deploy
 ```
 
-### 7. 自定义域名（推荐）
+### 7. 绑定自定义域名（推荐）
 
-Workers 默认的 `*.workers.dev` 域名在部分网络环境下不可直接访问。如果你有托管在 Cloudflare 的域名：
+Workers 默认的 `*.workers.dev` 域名在部分网络环境下不可直接访问。公开域名由
+Cloudflare 的域名绑定管理，不需要写进仓库或设置环境变量：
 
-1. 在 Cloudflare DNS 添加记录：`AAAA tvbox 100::` （已代理）
-2. 取消 `wrangler.toml` 中 `routes` 的注释，填入你的域名和 Zone ID
+- 在 Worker 的 **Settings → Domains & Routes** 中添加 Custom Domain 或 Route；
+- 使用 GitHub Actions 部署时，也可以在 Cloudflare Dashboard 的 Worker 部署设置中管理；
+- 自定义域名需要先托管在同一个 Cloudflare 账号下，并按 Cloudflare 的提示添加 DNS 记录。
+
+同一个 Worker 可以同时绑定多个域名。每个请求都会按当前命中的域名和协议生成配置中的
+`BASE_URL`、JAR、图片、直播和 MacCMS 链接，并在边缘按公网域名隔离缓存。因此不需要为
+每个域名单独部署，也不需要修改 `wrangler.toml` 里的 `routes`。
+
+GitHub 自动部署只需要配置 `CLOUDFLARE_API_TOKEN`。主 Worker 不读取任何公开域名变量。
+
+### 8. 可选：独立部署 Render 边缘代理
+
+如果 Render 服务需要通过 Cloudflare 域名访问并享受边缘缓存，可以单独部署一个代理 Worker：
+
+```bash
+RENDER_UPSTREAM_ORIGIN=https://你的-render-服务地址 npm run deploy:render-proxy
+```
+
+- `RENDER_UPSTREAM_ORIGIN`：Render 服务的 `http(s)` 源站地址，只在部署时作为 Worker 变量注入，不写入仓库。
+- `TVGATE_UPSTREAM_ORIGIN`（可选）：需要每 5 分钟唤醒的直播网关源站地址。
+- 代理 Worker 的公开域名同样在 Cloudflare 的 Domains & Routes 中绑定。它接受绑定到该 Worker 的任意域名，并把当前域名和协议转发给 Render。
+- 使用 GitHub Actions 时，在仓库 Secrets 中设置上述变量；配置了 `RENDER_UPSTREAM_ORIGIN` 后会自动部署代理，未配置则跳过。
+
+Render 应用本身不需要设置公开域名或 `BASE_URL`。它会优先使用平台传入的
+`X-Forwarded-Host` / `X-Forwarded-Proto`，并在转发头缺失或无效时回退到当前请求地址。
 
 ---
 
@@ -226,7 +250,8 @@ echo "your-api-key" | npx wrangler secret put ZBAPE_API_KEY
 │   ├── routes.ts          # HTTP 路由（Hono）
 │   ├── aggregator.ts      # 聚合流程编排
 │   ├── cf-entry.ts        # Cloudflare Worker 入口
-│   └── node-entry.ts      # Node.js 入口
+│   ├── cf-render-proxy-entry.ts # 可选的 Render 边缘代理 Worker
+│   └── node-entry.ts      # Node.js / Render 入口
 ├── scripts/
 │   ├── start.js           # 一键启动脚本
 │   └── build.js           # Node.js 构建脚本
@@ -234,6 +259,7 @@ echo "your-api-key" | npx wrangler secret put ZBAPE_API_KEY
 ├── docker-compose.yml
 ├── .env.example           # 环境变量模板
 ├── wrangler.toml          # CF Worker 配置
+├── wrangler.render-proxy.toml # CF Render 边缘代理配置
 └── package.json
 ```
 
@@ -261,6 +287,7 @@ KV 超时或不可用不会阻塞 Render 服务。
 |------|------|--------|
 | `ADMIN_TOKEN` | 管理后台密码（必填） | - |
 | `PORT` | 服务端口（Docker/本地） | `5678` |
+| `BASE_URL` | 仅本地/Docker 的回退地址及 JAR 代理改写地址；Cloudflare 和 Render 自动推导，无需配置 | - |
 | `CRON_SCHEDULE` | 定时聚合回退 Cron（服务器本地时区，Docker/Render 为 Asia/Shanghai） | `0 5 * * *` |
 | 聚合执行时刻 | 管理页“每天一次”可设置 HH:MM；Render/Node 精确到分钟，Cloudflare 每小时唤醒并在到点后的首个整点执行 | 05:00 |
 | `ZBAPE_API_KEY` | zbape.com 测速 API 密钥 | - |

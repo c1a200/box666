@@ -4,16 +4,12 @@ compatibility_date = "2024-12-30"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
-# 自定义域名（可选，推荐配置）
-# 取消注释并替换为你自己的域名和 Zone ID
-routes = [
-  { pattern = "tvbox.176111.xyz", zone_name = "176111.xyz", custom_domain = true }
-]
+# 自定义域名在 Cloudflare 部署设置 / Worker 域名绑定中管理，不在仓库登记。
+# 同一个 Worker 绑定多个域名时，每个请求会自动生成对应域名的链接。
 
 [triggers]
 crons = [
   "0 * * * *",    # 每小时唤醒一次：聚合/分级仍按后台设置判断是否到期，降低 KV 与调度消耗
-  "*/5 * * * *"   # 每 5 分钟保活 Render 主站与网关，避免免费实例休眠导致下载冷启动
 ]
 
 [[kv_namespaces]]
@@ -28,4 +24,3 @@ FETCH_TIMEOUT_MS = "5000"   # 抓取配置 JSON 超时（毫秒）
 SPEED_TEST_CONCURRENCY = "8"        # CF 保守并发（Render 可上调）
 SPEED_TEST_BUDGET_MS = "30000"      # CF 单批预算（毫秒，避免超过 Worker 时长上限）
 QUALITY_TIMEZONE = "Asia/Shanghai"  # 质量分级调度时区（IANA 名称）
-WORKER_BASE_URL = "https://tvbox.176111.xyz"  # CF 边缘代理依赖此配置（JAR/MacCMS/直播源代理）

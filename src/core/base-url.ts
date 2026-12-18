@@ -1,17 +1,84 @@
 import type { Context } from 'hono';
 import { BASE_URL_PLACEHOLDER } from './config';
+import type { AppConfig } from './types';
 
-export function getRequestBaseUrl(c: Context, fallback: string): string {
-  const host = c.req.header('Host');
-  if (!host) return fallback;
-  const proto = c.req.header('X-Forwarded-Proto')?.split(',')[0].trim() || 'http';
-  return `${proto}://${host}`;
+function parseForwardedHost(value: string | undefined): string {
+  if (!value || value.includes(',')) return '';
+  const host = value.trim();
+  if (!host) return '';
+  try {
+    const parsed = new URL(`http://${host}`);
+    if (
+      parsed.username
+      || parsed.password
+      || parsed.pathname !== '/'
+      || parsed.search
+      || parsed.hash
+      || !parsed.hostname
+    ) {
+      return '';
+    }
+    return parsed.host;
+  } catch {
+    return '';
+  }
+}
+
+function parseForwardedProto(value: string | undefined): string {
+  if (!value || value.includes(',')) return '';
+  const proto = value.trim().toLowerCase();
+  return proto === 'http' || proto === 'https' ? proto : '';
+}
+
+/**
+ * request 模式不登记任何公开域名：
+ * - Cloudflare 使用当前请求 URL（同一 Worker 绑定多个域名时各自命中）；
+ * - Render 信任平台/边缘代理传入的转发 host/proto，缺失时回退到请求 URL。
+ */
+export function getRequestBaseUrl(
+  c: Context,
+  config: Pick<AppConfig, 'platform' | 'baseUrlMode' | 'localBaseUrl'>,
+  legacyFallback = '',
+): string {
+  let requestUrl: URL | null = null;
+  try {
+    requestUrl = new URL(c.req.url);
+  } catch {
+    // Keep the legacy fallback below for malformed non-HTTP test/runtime requests.
+  }
+
+  if (config.baseUrlMode === 'local') {
+    const host = c.req.header('Host');
+    const fallback = (config.localBaseUrl || legacyFallback).replace(/\/$/, '');
+    if (!host) return fallback;
+    const proto = c.req.header('X-Forwarded-Proto')?.split(',')[0].trim().toLowerCase() || 'http';
+    return ['http', 'https'].includes(proto) ? `${proto}://${host}` : fallback;
+  }
+
+  if (config.platform === 'cf') {
+    if (requestUrl) return requestUrl.origin;
+    const fallback = (config.localBaseUrl || legacyFallback).replace(/\/$/, '');
+    return fallback;
+  }
+
+  const forwardedHost = parseForwardedHost(c.req.header('X-Forwarded-Host'));
+  const fallbackOrigin = requestUrl?.origin
+    || (config.localBaseUrl || legacyFallback).replace(/\/$/, '');
+  if (!requestUrl) return fallbackOrigin;
+  if (!forwardedHost) {
+    const fallbackProto = requestUrl.protocol.replace(':', '');
+    const proto = parseForwardedProto(c.req.header('X-Forwarded-Proto')) || fallbackProto;
+    return `${proto}://${requestUrl.host}`;
+  }
+  const proto = parseForwardedProto(c.req.header('X-Forwarded-Proto'))
+    || requestUrl.protocol.replace(':', '');
+  return `${proto}://${forwardedHost}`;
 }
 
 export function applyBaseUrlPlaceholder(json: string, baseUrl: string): string {
-  let result = json.replaceAll(BASE_URL_PLACEHOLDER, baseUrl);
-  result = result.replaceAll('%7B%7BBASE_URL%7D%7D', baseUrl);
-  return result;
+  // Function replacers avoid interpreting "$&", "$'" and similar sequences in a
+  // request-derived origin. Cover both raw and URL-encoded placeholders in any case.
+  return json.replace(/\{\{BASE_URL\}\}|%7B%7BBASE_URL%7D%7D/gi, () => baseUrl);
 }
 
 function stripHostPort(host: string): string {

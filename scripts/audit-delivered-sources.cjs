@@ -2,10 +2,10 @@ const crypto = require('crypto');
 const fs = require('fs');
 
 const DEFAULT_CONFIG_URLS = [
-  'https://box.176111.xyz/',
-  'https://box.176111.xyz/config-full.json',
-  'https://tvbox.176111.xyz/',
-  'https://tvbox.176111.xyz/config-full.json',
+  'https://box.example/',
+  'https://box.example/config-full.json',
+  'https://tvbox.example/',
+  'https://tvbox.example/config-full.json',
 ];
 const TVBOX_UA = 'okhttp/3.12.0';
 const CONCURRENCY = 8;

@@ -250,8 +250,18 @@ function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'
 
 // ─── 配置 ────────────────────────────────────────────────
 
+function isRenderRuntime(): boolean {
+  return Boolean(
+    process.env.RENDER
+    || process.env.RENDER_EXTERNAL_URL
+    || process.env.RENDER_SERVICE_ID
+    || process.env.RENDER_EXTERNAL_HOSTNAME,
+  );
+}
+
 async function buildConfig(port: number): Promise<AppConfig> {
-  const docker = isDocker();
+  const requestMode = isRenderRuntime();
+  const docker = !requestMode && isDocker();
   let lanIp = getLocalIp();
   let dockerMissingBaseUrl = false;
 
@@ -267,6 +277,8 @@ async function buildConfig(port: number): Promise<AppConfig> {
 
   const baseUrl = process.env.BASE_URL || `http://${lanIp || 'localhost'}:${port}`;
   return {
+    platform: 'node',
+    baseUrlMode: requestMode ? 'request' : 'local',
     adminToken: process.env.ADMIN_TOKEN,
     refreshToken: process.env.REFRESH_TOKEN,
     speedTimeoutMs: parseInt(process.env.SPEED_TIMEOUT_MS || '') || DEFAULT_SPEED_TIMEOUT_MS,
@@ -276,7 +288,7 @@ async function buildConfig(port: number): Promise<AppConfig> {
     speedTestBudgetMs: parseInt(process.env.SPEED_TEST_BUDGET_MS || '') || DEFAULT_SPEED_TEST_BUDGET_MS,
     cronSchedule: process.env.CRON_SCHEDULE || '0 5 * * *',
     qualityTimezone: process.env.QUALITY_TIMEZONE || 'Asia/Shanghai',
-    localBaseUrl: baseUrl.replace(/\/$/, ''),
+    ...(requestMode ? {} : { localBaseUrl: baseUrl.replace(/\/$/, '') }),
     dockerMissingBaseUrl,
     // 自动抓取（环境变量驱动）
     scrapeSourceUrl: process.env.SCRAPE_SOURCE_URL,
@@ -962,7 +974,7 @@ async function main() {
 
   let displayHost = 'localhost';
   try {
-    const u = new URL(config.localBaseUrl || '');
+    const u = new URL(config.localBaseUrl || process.env.RENDER_EXTERNAL_URL || '');
     displayHost = u.hostname;
   } catch { /* keep localhost */ }
 
