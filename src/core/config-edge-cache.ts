@@ -1,13 +1,16 @@
 const CONFIG_EDGE_CACHE_TTL_MS = 30000;
 const LIVE_EDGE_CACHE_TTL_MS = 60000;
 // 空闲超过新鲜期后仍先返回旧正文并后台刷新，避免低访问频率下每次下载都冷启动。
-// 配置旧正文保留 24 小时，保证隔天首次打开也能立即返回并后台刷新；
-// 直播内容变化更快，只保留 5 分钟。
-const CONFIG_EDGE_STALE_TTL_MS = 24 * 60 * 60 * 1000;
+// 配置旧正文只保留 5 分钟，避免错误响应或部署前的旧版本长期驻留边缘缓存；
+// 直播内容变化更快，同样只保留 5 分钟。
+const CONFIG_EDGE_STALE_TTL_MS = 5 * 60 * 1000;
 const LIVE_EDGE_STALE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_MAX_CACHEABLE_BODY_BYTES = 2 * 1024 * 1024;
 const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
 const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';
+// 内部存储键带 schema 版本，部署后可绕过历史坏缓存；该参数只给 Cache API 使用，
+// 不会出现在回源请求或客户端响应中。
+const CONFIG_EDGE_CACHE_SCHEMA = 'v2';
 const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json))?\/?)$/;
 const LIVE_AGGREGATE_PATH_RE = /^(?:\/(?:live|lives|live-config)|\/auth\/[^/]+\/(?:live|lives|live-config))\/?$/;
 const LIVE_SOURCE_PATH_RE = /^(?:\/auth\/[^/]+)?\/(?:live|lives)\/[^/]+$/;
@@ -97,6 +100,12 @@ function backgroundRefreshRequest(request: Request): Request {
     method: 'GET',
     headers,
   });
+}
+
+function edgeCacheStorageRequest(request: Request): Request {
+  const url = new URL(configEdgeCacheUrl(request));
+  url.searchParams.set('__tvbox_edge_cache', CONFIG_EDGE_CACHE_SCHEMA);
+  return new Request(url.toString(), { method: 'GET' });
 }
 
 function matchesIfNoneMatch(header: string | null, etag: string): boolean {
@@ -284,6 +293,23 @@ function bodyContainsLiveGenre(bytes: Uint8Array): boolean {
   return new TextDecoder().decode(bytes).includes('#genre#');
 }
 
+function bodyContainsDeliverableSites(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    return !!parsed
+      && typeof parsed === 'object'
+      && Array.isArray(parsed.sites)
+      && parsed.sites.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isDeliverableOriginResponse(live: boolean, bytes: Uint8Array): boolean {
+  return live ? bodyContainsLiveGenre(bytes) : bodyContainsDeliverableSites(bytes);
+}
+
 async function prepareOriginResponse(
   response: Response,
   live: boolean,
@@ -298,7 +324,7 @@ async function prepareOriginResponse(
   const buffered = await bufferResponseBody(response, maxBodyBytes);
   if (buffered.kind !== 'complete') return { delivered: buffered.response };
   const delivered = responseWithBytes(response, buffered.bytes);
-  if (live && !bodyContainsLiveGenre(buffered.bytes)) {
+  if (!isDeliverableOriginResponse(live, buffered.bytes)) {
     return { delivered };
   }
   return {
@@ -317,7 +343,11 @@ async function responseFromCache(
   request: Request,
   cached: Response,
   maxBodyBytes: number,
+  live: boolean,
 ): Promise<Response | undefined> {
+  const buffered = await bufferResponseBody(cached, maxBodyBytes);
+  if (buffered.kind !== 'complete') return undefined;
+  if (!isDeliverableOriginResponse(live, buffered.bytes)) return undefined;
   const etag = cached.headers.get('ETag') || '';
   if (matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
     return new Response(null, {
@@ -325,9 +355,7 @@ async function responseFromCache(
       headers: clientHeaders(cached.headers, true),
     });
   }
-  const buffered = await bufferResponseBody(cached, maxBodyBytes);
   const headers = clientHeaders(cached.headers);
-  if (buffered.kind !== 'complete') return undefined;
   return responseWithBytes(cached, buffered.bytes, headers);
 }
 
@@ -404,7 +432,7 @@ export async function serveConfigWithEdgeCache(
   const staleMs = options.staleWhileRevalidateMs
     ?? (live ? LIVE_EDGE_STALE_TTL_MS : CONFIG_EDGE_STALE_TTL_MS);
   const maxBodyBytes = resolveMaxBodyBytes(options.maxBodyBytes);
-  const cacheRequest = new Request(configEdgeCacheUrl(request), { method: 'GET' });
+  const cacheRequest = edgeCacheStorageRequest(request);
 
   try {
     const cached = await cache.match(cacheRequest);
@@ -413,7 +441,7 @@ export async function serveConfigWithEdgeCache(
       const age = now() - cachedAt;
       if (Number.isFinite(cachedAt) && age >= 0 && age < ttlMs) {
         try {
-          const cachedResponse = await responseFromCache(request, cached, maxBodyBytes);
+          const cachedResponse = await responseFromCache(request, cached, maxBodyBytes, live);
           if (cachedResponse) return cachedResponse;
           await cache.delete(cacheRequest).catch(() => false);
         } catch {
@@ -422,7 +450,7 @@ export async function serveConfigWithEdgeCache(
       }
       if (Number.isFinite(cachedAt) && age >= ttlMs && age < ttlMs + staleMs) {
         try {
-          const staleResponse = await responseFromCache(request, cached, maxBodyBytes);
+          const staleResponse = await responseFromCache(request, cached, maxBodyBytes, live);
           if (staleResponse) {
             refreshCacheInBackground(
               cache,

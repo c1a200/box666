@@ -177,8 +177,9 @@ export function configResponseCacheKey(
   kind: ConfigResponseKind,
   rootBaseUrl: string,
   authPrefix: string,
+  lastUpdate = '',
 ): string {
-  return `${kind}|${rootBaseUrl}|${authPrefix}`;
+  return `${kind}|${rootBaseUrl}|${authPrefix}|${lastUpdate}`;
 }
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
@@ -399,6 +400,7 @@ export function createApp(deps: AppDeps): Hono {
       KV_CLIENT_AUTH_DISTRIBUTION,
       KV_CREDENTIAL_DISTRIBUTION,
       KV_LIVE_MERGE_MODE,
+      KV_LAST_UPDATE,
       ...(config.workerBaseUrl ? [] : [KV_SMART_BASE_URL_ENABLED]),
     ]);
   }
@@ -1356,7 +1358,7 @@ export function createApp(deps: AppDeps): Hono {
     return parsed;
   }
 
-  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=86400';
+  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=60';
 
   async function configEtag(body: string): Promise<string> {
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
@@ -1486,6 +1488,14 @@ export function createApp(deps: AppDeps): Hono {
     }
   }
 
+  async function configRevision(): Promise<string> {
+    try {
+      return (await storage.get(KV_LAST_UPDATE)) || '';
+    } catch {
+      return '';
+    }
+  }
+
   // ─── 主配置 ────────────────────────────────────────────
   async function respondStartupConfig(c: any, filename?: string): Promise<Response> {
     await prefetchClientContextStorage();
@@ -1506,7 +1516,12 @@ export function createApp(deps: AppDeps): Hono {
     };
     if (filename) headers['Content-Disposition'] = `attachment; filename="${filename}"`;
 
-    const cacheKey = configResponseCacheKey('startup', ctx.rootBaseUrl, ctx.authPrefix);
+    const cacheKey = configResponseCacheKey(
+      'startup',
+      ctx.rootBaseUrl,
+      ctx.authPrefix,
+      await configRevision(),
+    );
     const cachedResponse = storage.getCachedResponse(cacheKey);
     if (cachedResponse !== null) {
       if (cachedResponse.stale) {
@@ -1700,7 +1715,12 @@ export function createApp(deps: AppDeps): Hono {
         'Access-Control-Allow-Origin': '*',
         'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
       };
-      const cacheKey = configResponseCacheKey('full', ctx.rootBaseUrl, ctx.authPrefix);
+      const cacheKey = configResponseCacheKey(
+        'full',
+        ctx.rootBaseUrl,
+        ctx.authPrefix,
+        await configRevision(),
+      );
       const cachedResponse = storage.getCachedResponse(cacheKey);
       if (cachedResponse !== null) {
         if (cachedResponse.stale) {

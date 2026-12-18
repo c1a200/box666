@@ -171,7 +171,7 @@ async function flush(context) {
       const callNumber = calls;
       if (callNumber === 2) await refreshGate;
       completed++;
-      return new Response('{"seq":' + callNumber + '}', {
+      return new Response('{"sites":[{"key":"seq-' + callNumber + '"}]}', {
         status: 200,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
@@ -179,7 +179,7 @@ async function flush(context) {
           'Cache-Control': 'public, max-age=30, stale-while-revalidate=60',
           'Access-Control-Allow-Origin': '*',
           ETag: 'W/"render-etag-' + callNumber + '"',
-          'Content-Length': String(Buffer.byteLength('{"seq":' + callNumber + '}', 'utf8')),
+          'Content-Length': String(Buffer.byteLength('{"sites":[{"key":"seq-' + callNumber + '"}]}', 'utf8')),
           'cf-cache-status': 'DYNAMIC',
           'cf-ray': 'fake-ray-LAX',
           'rndr-id': 'fake-render-id',
@@ -209,9 +209,9 @@ async function flush(context) {
       { cache, fetchImpl, now: () => now },
     );
     assert(first.status === 200, 'first Render config request must return 200');
-    assert(await first.text() === '{"seq":1}', 'first Render config response body must be preserved');
+    assert(await first.text() === '{"sites":[{"key":"seq-1"}]}', 'first Render config response body must be preserved');
     assert(first.headers.get('etag') === 'W/"render-etag-1"', 'Render ETag must be preserved');
-    assert(first.headers.get('content-length') === '9',
+    assert(first.headers.get('content-length') === '27',
       'Render config content length must be preserved');
     assert(
       first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
@@ -269,11 +269,11 @@ async function flush(context) {
       context,
       { cache, fetchImpl, now: () => now + 5000 },
     );
-    assert(second.status === 200 && await second.text() === '{"seq":1}',
+    assert(second.status === 200 && await second.text() === '{"sites":[{"key":"seq-1"}]}',
       'query variants must hit the same Render edge cache entry');
     assert(second.headers.get('etag') === 'W/"render-etag-1"',
       'cached Render config must keep its ETag');
-    assert(second.headers.get('content-length') === '9',
+    assert(second.headers.get('content-length') === '27',
       'cached Render config must keep its content length');
     assert(second.headers.get('cf-cache-status') === null,
       'cached Render config must not leak stale upstream CF headers');
@@ -324,7 +324,7 @@ async function flush(context) {
       context,
       { cache, fetchImpl, now: () => now + 100 },
     );
-    assert(refreshed.status === 200 && await refreshed.text() === '{"seq":2}',
+    assert(refreshed.status === 200 && await refreshed.text() === '{"sites":[{"key":"seq-2"}]}',
       'refreshed Render config must become the next cache hit');
     assert(refreshed.headers.get('etag') === 'W/"render-etag-2"',
       'refreshed Render config must update its ETag');
@@ -473,7 +473,7 @@ async function flush(context) {
               request.url === 'https://box666.onrender.com' + pathname,
               'Render config path must proxy to the same upstream path: ' + pathname,
             );
-            return new Response('{"ok":true}', {
+            return new Response('{"sites":[{"key":"render-path"}]}', {
               status: 200,
               headers: { 'Content-Type': 'application/json; charset=utf-8' },
             });

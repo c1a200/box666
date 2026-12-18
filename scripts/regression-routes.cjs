@@ -381,7 +381,7 @@ async function readSites(response) {
       + first.headers.get('content-length'));
     assert(firstContentLength > firstBody.length,
       'root config content length must count UTF-8 bytes rather than JavaScript characters');
-    assert(first.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+    assert(first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
       'root config must expose the shared client cache policy');
     const firstEtag = first.headers.get('etag');
     assert(typeof firstEtag === 'string' && /^"[0-9a-f]{32}"$/.test(firstEtag),
@@ -407,7 +407,7 @@ async function readSites(response) {
       '304 root config response must not carry a body content length');
     assert(notModified.headers.get('etag') === firstEtag,
       '304 root response must keep its ETag');
-    assert(notModified.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+    assert(notModified.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
       '304 root response must keep its shared client cache policy');
     assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
       '304 response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
@@ -419,7 +419,7 @@ async function readSites(response) {
       '/index.json must expose the exact UTF-8 byte length of the startup body');
     assert(index.headers.get('etag') === firstEtag,
       '/index.json must use the same ETag as the root startup body');
-    assert(index.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+    assert(index.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
       '/index.json must expose the same shared client cache policy');
     assert(index.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
       '/index.json must keep its download header on cached responses');
@@ -437,7 +437,7 @@ async function readSites(response) {
 
     const full = await tracked.app.request('https://box.example/config-full.json');
     assert(full.status === 200, 'full config request should return 200');
-    assert(full.headers.get('cache-control') === 'public, max-age=300, stale-while-revalidate=86400',
+    assert(full.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
       'full config must expose the shared client cache policy');
     const fullEtag = full.headers.get('etag');
     assert(typeof fullEtag === 'string' && /^"[0-9a-f]{32}"$/.test(fullEtag),
@@ -536,6 +536,39 @@ async function readSites(response) {
       'post-refresh response must expose the new config ETag');
     assert(cached.refreshPromises.length === 3,
       'a fresh cached response must not schedule another refresh');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'revision cache setup must return 200');
+    const firstBody = await first.text();
+    const firstEtag = first.headers.get('etag');
+    assert(JSON.parse(firstBody).sites.some((site) => site.key === 'source-good'),
+      'revision cache setup must include source-good');
+
+    // 模拟另一实例完成聚合后更新修订号并重写配置依赖；本实例没有收到主动失效。
+    await cached.delegate.put('last_update', '2026-12-15T02:03:04.000Z');
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('last_update');
+    cached.cache.delete('search_quota');
+
+    const afterRevision = await tracked.app.request('https://box.example/');
+    assert(afterRevision.status === 200, 'root config after external revision must return 200');
+    const afterRevisionBody = await afterRevision.text();
+    const afterRevisionEtag = afterRevision.headers.get('etag');
+    assert(!JSON.parse(afterRevisionBody).sites.some((site) => site.key === 'source-good'),
+      'a changed last_update revision must bypass the previous response cache entry');
+    assert(afterRevisionBody !== firstBody && afterRevisionEtag && afterRevisionEtag !== firstEtag,
+      'a changed last_update revision must expose a fresh config body and ETag');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'a changed last_update revision must rebuild instead of returning the old cached body');
+
+    const cachedHit = await tracked.app.request('https://box.example/');
+    assert(cachedHit.status === 200 && await cachedHit.text() === afterRevisionBody
+      && cachedHit.headers.get('etag') === afterRevisionEtag,
+      'the new last_update revision must serve its own cached response');
   }
 
   {
