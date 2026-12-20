@@ -73,6 +73,67 @@ async function flush(context) {
 }
 
 (async () => {
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls++;
+      const body = JSON.stringify({
+        sites: [{
+          key: 'origin-links',
+          api: RENDER_UPSTREAM_ORIGIN + '/api/demo',
+          ext: JSON.stringify({ image: RENDER_UPSTREAM_ORIGIN + '/img/demo.png' }),
+          unrelated: RENDER_UPSTREAM_ORIGIN + '.other.example/api',
+          query: RENDER_UPSTREAM_ORIGIN + '?v=1',
+        }],
+        spider: RENDER_UPSTREAM_ORIGIN + '/jar/demo',
+      });
+      return new Response(body, { headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(body)),
+        ETag: '"upstream-body"',
+        'Last-Modified': 'Tue, 01 Dec 2026 00:00:00 GMT',
+      } });
+    };
+    const etags = [];
+    for (const origin of [PUBLIC_ORIGIN, SECOND_PUBLIC_ORIGIN]) {
+      const response = await handleConfiguredEdgeRequest(new Request(origin + '/', {
+        headers: { 'X-Forwarded-Host': 'attacker.example' },
+      }), context, { cache, fetchImpl });
+      const text = await response.text();
+      const body = JSON.parse(text);
+      assert(body.sites[0].api === origin + '/api/demo' && body.spider === origin + '/jar/demo',
+        'proxy must rewrite Render request-host links to each bound public origin');
+      assert(JSON.parse(body.sites[0].ext).image === origin + '/img/demo.png',
+        'proxy must rewrite links inside embedded JSON strings');
+      assert(body.sites[0].unrelated === RENDER_UPSTREAM_ORIGIN + '.other.example/api',
+        'proxy must not rewrite an unrelated host sharing the origin prefix');
+      assert(body.sites[0].query === origin + '?v=1', 'proxy must rewrite origin-only query URLs');
+      assert(Number(response.headers.get('content-length')) === Buffer.byteLength(text),
+        'rewritten response must retain an exact byte length');
+      const etag = response.headers.get('etag');
+      assert(etag && etag !== '"upstream-body"' && response.headers.get('last-modified') === null,
+        'rewritten body must have its own validator');
+      etags.push(etag);
+      await flush(context);
+    }
+    assert(etags[0] !== etags[1], 'different public origins must have different rewritten validators');
+    const conditional = await handleConfiguredEdgeRequest(new Request(PUBLIC_ORIGIN + '/', {
+      headers: { 'If-None-Match': etags[0] },
+    }), context, { cache, fetchImpl });
+    assert(conditional.status === 304 && calls === 2,
+      'rewritten config must support edge cache revalidation without refetching Render');
+
+    const live = await handleConfiguredEdgeRequest(new Request(PUBLIC_ORIGIN + '/live'), context, {
+      fetchImpl: async () => new Response('News,#genre#\nNews,' + RENDER_UPSTREAM_ORIGIN + '/live/demo\n', {
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    });
+    assert((await live.text()).includes(PUBLIC_ORIGIN + '/live/demo'),
+      'proxy must rewrite aggregate live text to the public origin');
+  }
+
   for (const origin of [PUBLIC_ORIGIN, SECOND_PUBLIC_ORIGIN, 'http://localhost:8787', 'https://any-bound-host.example']) {
     const seen = [];
     const response = await handleConfiguredEdgeRequest(

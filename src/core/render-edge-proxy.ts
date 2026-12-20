@@ -220,6 +220,25 @@ function sanitizeUpstreamHeaders(
   return headers;
 }
 
+function rewriteConfigOrigins(body: string, upstreamOrigin: string, publicOrigin: string): string {
+  const escapedOrigin = upstreamOrigin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const originPattern = new RegExp(`${escapedOrigin}(?=$|[/?#"\\\\\\s])`, 'g');
+  const rewrite = (value: string) => value.replace(originPattern, () => publicOrigin);
+  try {
+    let changed = false;
+    const config = JSON.parse(body, (_key, value) => {
+      if (typeof value !== 'string') return value;
+      const rewritten = rewrite(value);
+      changed ||= rewritten !== value;
+      return rewritten;
+    });
+    return changed ? JSON.stringify(config) : body;
+  } catch {
+    // Aggregate live routes return plain text rather than JSON.
+    return rewrite(body);
+  }
+}
+
 async function fetchRenderUpstream(
   request: Request,
   upstreamOrigin: string,
@@ -251,6 +270,25 @@ async function fetchRenderUpstream(
     upstreamOrigin,
     publicOrigin,
   );
+  const encoding = headers.get('content-encoding')?.toLowerCase();
+  if (configFetch && upstreamResponse.status === 200 && (!encoding || encoding === 'identity')) {
+    const body = await upstreamResponse.text();
+    const rewritten = rewriteConfigOrigins(body, upstreamOrigin, publicOrigin);
+    if (rewritten !== body) {
+      const bytes = new TextEncoder().encode(rewritten);
+      headers.set('content-length', String(bytes.byteLength));
+      // The origin's validator describes a different body after rewriting.
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const etag = Array.from(new Uint8Array(digest).slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      headers.set('etag', `"${etag}"`);
+      headers.delete('last-modified');
+    }
+    return new Response(rewritten, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers,
+    });
+  }
   return new Response(upstreamResponse.body, {
     status: upstreamResponse.status,
     statusText: upstreamResponse.statusText,

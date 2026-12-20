@@ -171,11 +171,12 @@ RENDER_UPSTREAM_ORIGIN=https://你的-render-服务地址 npm run deploy:render-
 
 - `RENDER_UPSTREAM_ORIGIN`：Render 服务的 `http(s)` 源站地址，只在部署时作为 Worker 变量注入，不写入仓库。
 - `TVGATE_UPSTREAM_ORIGIN`（可选）：需要每 5 分钟唤醒的直播网关源站地址。
-- 代理 Worker 的公开域名同样在 Cloudflare 的 Domains & Routes 中绑定。它接受绑定到该 Worker 的任意域名，并把当前域名和协议转发给 Render。
+- 代理 Worker 的公开域名同样在 Cloudflare 的 Domains & Routes 中绑定。它接受绑定到该 Worker 的任意域名，并在下发配置和聚合直播时将源站链接改写为当前域名。
 - 使用 GitHub Actions 时，在仓库 Secrets 中设置上述变量；配置了 `RENDER_UPSTREAM_ORIGIN` 后会自动部署代理，未配置则跳过。
 
-Render 应用本身不需要设置公开域名或 `BASE_URL`。它会优先使用平台传入的
-`X-Forwarded-Host` / `X-Forwarded-Proto`，并在转发头缺失或无效时回退到当前请求地址。
+Render 应用本身不需要设置公开域名或 `BASE_URL`。它使用当前请求自身的 Host，
+忽略 `X-Forwarded-Host`；`X-Forwarded-Proto: https` 仅用于恢复平台 TLS 终止前的
+HTTPS 协议，不能将已有的 HTTPS 请求降级。绑定多个域名后，各域名生成自己的链接。
 
 ---
 

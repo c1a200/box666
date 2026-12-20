@@ -421,32 +421,44 @@ async function readSites(response) {
     assert(!spoofedBody.includes('attacker.example'), 'CF must never reflect X-Forwarded-Host');
 
     const render = makeApp({
+      storageClass: InstrumentedCachedStorage,
       config: { platform: 'node', baseUrlMode: 'request' },
       mergedConfig: placeholderConfig,
       mergedConfigFull: placeholderConfig,
     });
-    const renderForwarded = await render.app.request('https://render.internal/', {
-      headers: { 'X-Forwarded-Host': 'public-one.example', 'X-Forwarded-Proto': 'https' },
-    });
-    const renderForwardedBody = JSON.stringify(await renderForwarded.json());
-    assert(renderForwardedBody.includes('https://public-one.example/'),
-      'Render must use a valid forwarded public host and scheme');
-
-    for (const badHost of ['one.example, two.example', 'bad.example/path', 'https://bad.example']) {
-      const fallback = await render.app.request('https://render.internal/', {
-        headers: { 'X-Forwarded-Host': badHost, 'X-Forwarded-Proto': 'https' },
-      });
-      const fallbackBody = JSON.stringify(await fallback.json());
-      assert(fallbackBody.includes('https://render.internal/'),
-        'Render must fall back to the request URL for an invalid forwarded host');
-      assert(!fallbackBody.includes(badHost), 'Render must not reflect an invalid forwarded host');
+    for (const path of ['/', '/index.json', '/config-full.json', '/live.json']) {
+      const clean = await render.app.request('https://public-one.example' + path);
+      assert(clean.status === 200, 'Render public route must return 200: ' + path);
+      const cleanBody = await clean.text();
+      for (const badHost of ['attacker.example', 'one.example, two.example', 'bad.example/path', 'https://bad.example']) {
+        const spoofed = await render.app.request('https://public-one.example' + path, {
+          headers: { 'X-Forwarded-Host': badHost, 'X-Forwarded-Proto': 'http' },
+        });
+        assert(spoofed.status === 200 && await spoofed.text() === cleanBody,
+          'Render forwarding spoof must not change the body, including cached responses: ' + path);
+        assert(spoofed.headers.get('etag') === clean.headers.get('etag'),
+          'Render forwarding spoof must not change the response validator');
+      }
     }
-    const badProto = await render.app.request('https://render.internal/', {
-      headers: { 'X-Forwarded-Host': 'public-one.example', 'X-Forwarded-Proto': 'javascript' },
+    const secondBody = JSON.stringify(await readConfig(await render.app.request('https://public-two.example/')));
+    assert(secondBody.includes('https://public-two.example/api/prefixed')
+      && secondBody.includes('https://public-two.example/img/demo.png')
+      && !secondBody.includes('public-one.example'),
+    'Render must adapt placeholders and caches to each actual request host');
+
+    const tlsTerminated = await render.app.request('http://public-one.example/', {
+      headers: { 'X-Forwarded-Host': 'attacker.example', 'X-Forwarded-Proto': 'https' },
     });
-    const badProtoBody = JSON.stringify(await badProto.json());
-    assert(badProtoBody.includes('https://public-one.example/'),
-      'Render must fall back to the request scheme for an invalid forwarded proto');
+    const tlsBody = JSON.stringify(await readConfig(tlsTerminated));
+    assert(tlsBody.includes('https://public-one.example/api/prefixed') && !tlsBody.includes('attacker.example'),
+      'Render must restore HTTPS after platform TLS termination without trusting forwarded host');
+    for (const badProto of ['javascript', 'https, http']) {
+      const badProtoBody = JSON.stringify(await readConfig(await render.app.request('https://public-one.example/', {
+        headers: { 'X-Forwarded-Host': 'attacker.example', 'X-Forwarded-Proto': badProto },
+      })));
+      assert(badProtoBody.includes('https://public-one.example/api/prefixed') && !badProtoBody.includes('attacker.example'),
+        'Render must retain the request origin for invalid forwarding headers');
+    }
   }
 
   {
