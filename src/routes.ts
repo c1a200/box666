@@ -1295,6 +1295,18 @@ export function createApp(deps: AppDeps): Hono {
         }
         return true;
       });
+      if (rootStrictHealthy && startupSites.length === 0) {
+        const temporaryFailureKeys = new Set((qualityPool?.entries || [])
+          .filter((entry) => entry.grade === 'transient' || entry.grade === 'timeout')
+          .map((entry) => entry.key));
+        // A platform-wide probe failure must not erase the root config. Keep
+        // only a few ordinary fallbacks and avoid automatic quick searches.
+        startupSites = byStartupQuality(sitesWithOriginalQuickSearch.filter((site) => (
+          (site.type === 0 || site.type === 1)
+          && site.searchable === 1
+          && temporaryFailureKeys.has(site.key)
+        ))).slice(0, 3).map((site) => ({ ...site, quickSearch: 0 }));
+      }
     }
 
     parsed.sites = startupSites;

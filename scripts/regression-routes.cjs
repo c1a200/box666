@@ -348,6 +348,45 @@ async function readSites(response) {
   }
 
   {
+    const fallbackSites = Array.from({ length: 6 }, (_, index) => ({
+      key: 'temporary-' + index,
+      name: 'Temporary ' + index,
+      type: 1,
+      api: 'https://source.example/temporary-' + index,
+      searchable: 1,
+      quickSearch: 0,
+    }));
+    fallbackSites.push({ key: 'deterministic-dead', name: 'Dead', type: 1,
+      api: 'https://source.example/dead', searchable: 1, quickSearch: 1 });
+    const pool = { updatedAt: new Date().toISOString(), entries: fallbackSites.map((site, index) => ({
+      key: site.key, name: site.name, grade: index < 6 ? 'transient' : 'unusable',
+      speedMs: null, result: 'error', consecutiveFailures: 3,
+      failureKind: index < 6 ? 'transient' : 'invalid',
+      ...(index === 6 ? { httpStatus: 404 } : {}),
+    })) };
+    const { app } = makeApp({
+      mergedConfig: { sites: fallbackSites, lives: [] },
+      qualityPool: pool,
+    });
+    const root = await readSites(await app.request('https://box.example/'));
+    assert(root.length === 3 && root.every((site) => site.key.startsWith('temporary-') && site.quickSearch === 0),
+      'platform-wide temporary failures must retain a bounded manual fallback without sending unusable sources: '
+        + JSON.stringify(root.map((site) => ({ key: site.key, searchable: site.searchable, quickSearch: site.quickSearch }))));
+    const full = await readSites(await app.request('https://box.example/config-full.json'));
+    assert(full.filter((site) => site.key.startsWith('temporary-')).length === 6,
+      'empty-root recovery must not truncate the full fallback config');
+
+    const blocked = makeApp({
+      mergedConfig: { sites: fallbackSites.slice(1), lives: [] },
+      mergedConfigFull: { sites: fallbackSites, lives: [] }, qualityPool: pool,
+      blacklist: { sites: [siteFingerprint(fallbackSites[0])], parses: [], lives: [] },
+    });
+    const blockedRoot = await readSites(await blocked.app.request('https://box.example/'));
+    assert(!blockedRoot.some((site) => site.key === 'temporary-0') && blockedRoot.length === 3,
+      'empty-root recovery must honor the blacklist before choosing fallback sources');
+  }
+
+  {
     const tracked = makeApp({ storageClass: TrackingBatchStorage });
     const response = await tracked.app.request('https://box.example/');
     assert(response.status === 200, 'tracked root config should return 200');
