@@ -82,7 +82,7 @@ function buildConfig(env: CfEnv): AppConfig {
 }
 
 const QUALITY_CHUNK_SIZE = 8;
-const QUALITY_PROBE_VERSION = 2;
+const QUALITY_PROBE_VERSION = 3;
 let qualityChunkInFlight: Promise<void> | null = null;
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
@@ -432,8 +432,9 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
       if (typeof mergedConfig.spider === 'string') globalSpider = mergedConfig.spider;
     } catch { /* keep undefined */ }
   }
-  const result = await runQualityGradingChunk(storage, sites, cursor, QUALITY_CHUNK_SIZE, mode, timezone, globalSpider, { prioritizeProbeable: true });
-  const targetTotal = result.targetTotal || sites.length;
+  const result = await runQualityGradingChunk(storage, sites, cursor, QUALITY_CHUNK_SIZE, mode, timezone, globalSpider,
+    { prioritizeProbeable: true, groupProbeResources: true });
+  const targetTotal = result.targetTotal;
   const processed = result.done ? targetTotal : Math.max(status.processed || 0, result.cursor);
   if (result.done) {
     await finishQualityRun(storage, processed, targetTotal, false, result.mode, timezone);

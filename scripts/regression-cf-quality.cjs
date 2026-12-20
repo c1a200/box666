@@ -133,6 +133,36 @@ function fixture(legacyCursor = 0) {
     await Promise.all(idle.tasks);
     assert(idle.tasks.length === 0 && idle.kv.putCalls === priorWrites,
       'idle two-minute ticks must not launch live probes or consume KV writes');
+
+    const shared = fixture();
+    const commonSites = Array.from({ length: 400 }, (_, index) => ({
+      key: 'shared-' + index, name: 'Shared ' + index, type: 3, api: 'csp_Test', searchable: 1,
+      jar: 'https://jar.example/shared.jar',
+    }));
+    commonSites.push({ key: 'ordinary', name: 'Ordinary', type: 1,
+      api: 'https://api.example/ordinary', searchable: 1 });
+    await shared.kv.put('search_quality_candidates', JSON.stringify({ sites: commonSites }));
+    await shared.kv.put('search_quality_pool', JSON.stringify({ updatedAt: new Date().toISOString(),
+      entries: commonSites.map((site) => ({ key: site.key, name: site.name,
+        grade: site.type === 3 ? 'untestable' : 'transient', result: 'not_probed',
+        speedMs: null, consecutiveFailures: 0 })) }));
+    const initialWrites = shared.kv.putCalls;
+    let sharedFetches = 0;
+    global.fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      sharedFetches++;
+      return new Response(url.hostname === 'jar.example' ? emptyZip : '{"list":[{"vod_id":1}]}');
+    };
+    await shared.worker.scheduled({}, shared.env, shared.ctx);
+    await Promise.all(shared.tasks);
+    const sharedStatus = JSON.parse(await shared.kv.get('search_quality_status'));
+    const sharedPool = JSON.parse(await shared.kv.get('search_quality_pool'));
+    assert(sharedStatus.state === 'done' && sharedStatus.total === 2 && sharedStatus.cursor === 2,
+      'hundreds of shared-JAR sources must complete in one resource batch');
+    assert(sharedFetches === 2 && sharedPool.entries.filter((entry) => entry.jarProbeResult === 'ok').length === 400,
+      'one shared JAR download must update every dependent source');
+    assert(shared.kv.putCalls - initialWrites <= 4,
+      'a shared-JAR full round must use at most four KV writes and keep the unchanged candidate snapshot');
   } finally {
     global.fetch = originalFetch;
   }

@@ -37,7 +37,7 @@ function remoteJarCandidate(raw: string | undefined): string | null {
   return trimmed;
 }
 
-function siteJarString(site: TVBoxSite, globalSpider?: string): string | null {
+export function siteJarString(site: TVBoxSite, globalSpider?: string): string | null {
   const own = typeof site.jar === 'string' ? site.jar.trim() : '';
   if (own) return remoteJarCandidate(own);
   // ext 在 type=3 中常是 Base64/JSON 配置而不是 JAR 地址。只有远程 URL

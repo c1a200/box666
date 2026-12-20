@@ -17,7 +17,7 @@ import type {
 } from './types';
 import type { Storage } from '../storage/interface';
 import { batchSiteSpeedTest, isSiteProbeable, type SiteProbeResult } from './speedtest';
-import { probeJarHealth, previousJarProbe, applyJarProbeToEntry, isRemoteJarSite, resolveProbeJarSource, type JarProbeResult } from './jar-health';
+import { probeJarHealth, previousJarProbe, siteJarString, applyJarProbeToEntry, isRemoteJarSite, resolveProbeJarSource, type JarProbeResult } from './jar-health';
 import { isInvalidProbeFailure } from './probe-classification';
 import { classifySearchSource } from './search-quota';
 import { calculateQualityScore, compareQualityEntries, normalizeQualityGrade, qualityConfidenceForEntry, qualityScoreForEntry } from './quality-ranking';
@@ -988,6 +988,12 @@ export async function persistQualityCandidates(storage: Storage, sites: TVBoxSit
     const { __upstreamNames: _internal, ...publicSite } = site;
     return publicSite;
   });
+  const previous = await storage.get(KV_SEARCH_QUALITY_CANDIDATES);
+  if (previous) {
+    try {
+      if (JSON.stringify(JSON.parse(previous).sites) === JSON.stringify(searchable)) return;
+    } catch { /* Replace malformed snapshots. */ }
+  }
   await storage.put(KV_SEARCH_QUALITY_CANDIDATES, JSON.stringify({
     updatedAt: new Date().toISOString(),
     sites: searchable,
@@ -1055,7 +1061,7 @@ export async function runQualityGradingChunk(
   requestedMode: SearchQualityRunMode = 'candidate',
   timezone = QUALITY_TIMEZONE,
   globalSpider?: string,
-  options: { prioritizeProbeable?: boolean } = {},
+  options: { prioritizeProbeable?: boolean; groupProbeResources?: boolean } = {},
 ): Promise<{ done: boolean; cursor: number; processed: number; targetTotal: number; mode: SearchQualityRunMode; snapshot?: SearchQualitySnapshot }> {
   const allSearchable = collectSearchableSites(sites);
   const previous = await loadQualityPool(storage);
@@ -1070,17 +1076,33 @@ export async function runQualityGradingChunk(
     target = [...target.filter(isSiteProbeable), ...target.filter((site) => !isSiteProbeable(site))];
   }
   const resolvedGlobalSpider = await resolveProbeJarSource(storage, globalSpider);
+  const batches: TVBoxSite[][] = [];
+  if (options.groupProbeResources) {
+    const grouped = new Map<string, TVBoxSite[]>();
+    for (const site of target) {
+      const resource = isSiteProbeable(site) ? `api:${site.key}` : siteJarString(site, resolvedGlobalSpider);
+      if (!resource) continue;
+      const group = grouped.get(resource) || [];
+      group.push(site);
+      grouped.set(resource, group);
+    }
+    batches.push(...grouped.values());
+  } else {
+    batches.push(...target.map((site) => [site]));
+  }
+  const targetTotal = batches.length;
   const start = Math.max(0, Math.floor(cursor));
-  if (start >= target.length) {
+  if (start >= targetTotal) {
     const entries = buildQualityEntries(allSearchable, new Map(), previousEntries, await loadHealthMap(storage), new Map(), resolvedGlobalSpider);
     const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable, previous?.updatedAt || '');
     await persistQualitySnapshot(storage, snapshot);
     await persistQualityCandidates(storage, allSearchable);
     await markQualityRun(storage, new Date(), mode, timezone);
-    return { done: true, cursor: target.length, processed: 0, targetTotal: target.length, mode, snapshot };
+    return { done: true, cursor: targetTotal, processed: 0, targetTotal, mode, snapshot };
   }
 
-  const batch = target.slice(start, start + Math.max(1, batchSize));
+  const selectedBatches = batches.slice(start, start + Math.max(1, batchSize));
+  const batch = selectedBatches.flat();
   const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, 25000);
   const healthMap = await loadHealthMap(storage);
   const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider);
@@ -1094,11 +1116,11 @@ export async function runQualityGradingChunk(
     hasFreshEvidence ? new Date().toISOString() : (previous?.updatedAt || ''),
   );
   await persistQualitySnapshot(storage, snapshot);
-  const done = start + batch.length >= target.length;
+  const done = start + selectedBatches.length >= targetTotal;
   // 候选快照在同一次分片运行中保持不变，仅在起点或终点落盘，避免重复占用 KV。
   if (start === 0 || done) await persistQualityCandidates(storage, allSearchable);
   if (done) await markQualityRun(storage, new Date(), mode, timezone);
-  return { done, cursor: start + batch.length, processed: batch.length, targetTotal: target.length, mode, snapshot };
+  return { done, cursor: start + selectedBatches.length, processed: selectedBatches.length, targetTotal, mode, snapshot };
 }
 
 /**
