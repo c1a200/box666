@@ -577,8 +577,9 @@ export default {
     const scheduledAt = new Date(event.scheduledTime || now.getTime());
     const configuredHours = Number(env.LIVE_MAINTENANCE_INTERVAL_HOURS || 24);
     const maintenanceHours = Number.isInteger(configuredHours) && configuredHours >= 1
-      && configuredHours <= 24 && 24 % configuredHours === 0 ? configuredHours : 24;
-    if (scheduledAt.getUTCMinutes() !== 0 || scheduledAt.getUTCHours() % maintenanceHours !== 0) return;
+      && configuredHours <= 8760 ? configuredHours : 24;
+    const scheduledMinute = Math.floor(scheduledAt.getTime() / 60_000);
+    if (scheduledMinute % (maintenanceHours * 60) >= 2) return;
 
     // 没有待执行质量分片时，推进直播正文准备与少量直播测速。
     // 未完成正文预构建的直播入口绝不下发，因此必须先补齐直播分片。

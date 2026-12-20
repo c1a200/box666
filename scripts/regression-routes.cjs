@@ -290,6 +290,17 @@ async function readSites(response) {
 
 (async () => {
   {
+    const { app, storage } = makeApp();
+    for (const hours of [6, 18, 24, 37, 72]) {
+      const response = await app.request('https://box.example/admin/cron-interval', {
+        method: 'PUT', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interval: hours * 60, time: '05:00' }),
+      });
+      assert(response.status === 200 && await storage.get('cron_interval') === String(hours * 60),
+        'custom update intervals must persist without being restricted to presets');
+    }
+  }
+  {
     const { app } = makeApp();
     const sites = await readSites(await app.request('https://box.example/'));
     assert(sites.length >= 2, 'root link should receive enabled startup sites when requireAuth is false');

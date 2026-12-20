@@ -312,7 +312,7 @@ function intervalToCron(minutes: number, time = DEFAULT_CRON_TIME): string {
     case 360:  return '0 */6 * * *';
     case 720:  return '0 */12 * * *';
     case 1440: return daily;
-    default:   return daily;
+    default:   return '* * * * *';
   }
 }
 
@@ -816,7 +816,12 @@ async function main() {
       currentTask.stop();
     }
     currentSchedule = cronExpr;
-    currentTask = cron.schedule(cronExpr, () => {
+    currentTask = cron.schedule(cronExpr, async () => {
+      if (cronExpr === '* * * * *') {
+        const last = await storage.get(KV_LAST_UPDATE);
+        const elapsed = Date.now() - Date.parse(last || '');
+        if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < intervalMin * 60_000) return;
+      }
       console.log(`[cron] Triggered at ${new Date().toISOString()}`);
       runWithGuard();
     }, { timezone: config.qualityTimezone || 'Asia/Shanghai' });

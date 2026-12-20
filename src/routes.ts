@@ -1961,9 +1961,8 @@ export function createApp(deps: AppDeps): Hono {
     }
 
     const interval = body.interval;
-    const validIntervals = [60, 180, 360, 720, 1440];
-    if (!interval || !validIntervals.includes(interval)) {
-      return c.json({ error: `interval must be one of: ${validIntervals.join(', ')}` }, 400);
+    if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < 60 || interval > 525600) {
+      return c.json({ error: 'interval must be an integer between 60 and 525600 minutes' }, 400);
     }
 
     const time = normalizeCronTime(body.time ?? DEFAULT_CRON_TIME);

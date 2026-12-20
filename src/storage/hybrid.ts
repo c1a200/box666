@@ -183,7 +183,7 @@ export class HybridStorage implements Storage {
     this.local = local;
     this.remote = remote;
     const hours = options.derivedSyncIntervalHours;
-    this.derivedSyncIntervalMs = typeof hours === 'number' && Number.isInteger(hours) && hours >= 1 && hours <= 24
+    this.derivedSyncIntervalMs = typeof hours === 'number' && Number.isInteger(hours) && hours >= 1 && hours <= 8760
       ? hours * 60 * 60 * 1000 : DERIVED_SYNC_INTERVAL_MS;
   }
 

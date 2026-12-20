@@ -30,6 +30,9 @@ class MemoryStorage {
   assert((await new HybridStorage(new MemoryStorage(), new MemoryStorage(),
     { derivedSyncIntervalHours: 6 }).getDiagnostics()).derivedSyncIntervalMs === 6 * 60 * 60 * 1000,
   'an explicitly configured six-hour interval must remain available');
+  assert((await new HybridStorage(new MemoryStorage(), new MemoryStorage(),
+    { derivedSyncIntervalHours: 37 }).getDiagnostics()).derivedSyncIntervalMs === 37 * 60 * 60 * 1000,
+  'custom intervals longer than a day must not revert to the default');
   await saveLiveDistribution(storage, { blockedKeys: ['blocked-source'], pinnedKeys: ['other-source'],
     maxSources: 5, attachToAuth: false });
   assert(JSON.parse(await remote.get('live_distribution')).blockedKeys.includes('blocked-source'),
