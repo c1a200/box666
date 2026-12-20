@@ -566,6 +566,11 @@ export default {
       return;
     }
 
+    // Frequent ticks only advance active work. Idle maintenance keeps its old
+    // hourly frequency so live probes do not multiply KV writes.
+    const scheduledAt = new Date(event.scheduledTime || now.getTime());
+    if (scheduledAt.getUTCMinutes() !== 0) return;
+
     // 没有待执行质量分片时，推进直播正文准备与少量直播测速。
     // 未完成正文预构建的直播入口绝不下发，因此必须先补齐直播分片。
     // 同时核对输入签名：新聚合可能已持久化新输入，但旧 prepare state 仍是

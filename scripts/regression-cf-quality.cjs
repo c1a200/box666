@@ -14,9 +14,9 @@ function assert(condition, message) {
 }
 
 class MemoryKV {
-  constructor(seed) { this.data = new Map(Object.entries(seed)); }
+  constructor(seed) { this.data = new Map(Object.entries(seed)); this.putCalls = 0; }
   async get(key) { return this.data.get(key) ?? null; }
-  async put(key, value) { this.data.set(key, value); }
+  async put(key, value) { this.putCalls++; this.data.set(key, value); }
 }
 
 function fixture(legacyCursor = 0) {
@@ -107,6 +107,31 @@ function fixture(legacyCursor = 0) {
     assert(retained.entries.filter((entry) => entry.key.startsWith('api-'))
       .every((entry) => entry.grade === 'good' && entry.consecutiveFailures === 0),
     'Worker request limits must not turn healthy sources into source failures');
+
+    const invalidBody = fixture();
+    global.fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.hostname === 'jar.example') return new Response(emptyZip);
+      if (url.pathname === '/0') return new Response('Forbidden', { status: 200 });
+      return new Response('{"list":[{"vod_id":1}]}');
+    };
+    await invalidBody.worker.scheduled({}, invalidBody.env, invalidBody.ctx);
+    await Promise.all(invalidBody.tasks);
+    const validated = JSON.parse(await invalidBody.kv.get('search_quality_pool'));
+    assert(validated.entries.filter((entry) => entry.grade === 'excellent').length === 5
+      && validated.entries.find((entry) => entry.key === 'api-0').grade === 'transient',
+    'HTTP 200 error text must not be graded as an excellent film API');
+
+    const idle = fixture();
+    await idle.kv.put('search_quality_status', JSON.stringify({ state: 'done', cursor: 20, total: 20 }));
+    await idle.kv.put('search_quality_schedule', JSON.stringify({ enabled: false, timezone: 'Asia/Shanghai' }));
+    const priorWrites = idle.kv.putCalls;
+    global.fetch = async () => { throw new Error('idle tick must not fetch'); };
+    const minuteTwo = Math.floor(Date.now() / 3600000) * 3600000 + 120000;
+    await idle.worker.scheduled({ scheduledTime: minuteTwo }, idle.env, idle.ctx);
+    await Promise.all(idle.tasks);
+    assert(idle.tasks.length === 0 && idle.kv.putCalls === priorWrites,
+      'idle two-minute ticks must not launch live probes or consume KV writes');
   } finally {
     global.fetch = originalFetch;
   }

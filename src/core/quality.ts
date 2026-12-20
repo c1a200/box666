@@ -1079,7 +1079,7 @@ export async function runQualityGradingChunk(
   }
 
   const batch = target.slice(start, start + Math.max(1, batchSize));
-  const probeMap = await batchSiteSpeedTest(batch, 3000, false, 6, 25000);
+  const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, 25000);
   const healthMap = await loadHealthMap(storage);
   const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider);
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, resolvedGlobalSpider);
