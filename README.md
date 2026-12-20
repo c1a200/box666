@@ -304,11 +304,14 @@ KV 超时或不可用不会阻塞 Render 服务。
 | `STARTUP_AGGREGATION_WARM_DELAY_MS` | 有缓存时的启动聚合延迟 | `600000` |
 | `STARTUP_AGGREGATION_MAX_AGE_MS` | 缓存超过该时间才立即聚合 | `86400000` |
 | `CF_KV_TIMEOUT_MS` | Render 访问 Cloudflare KV 的超时 | `2500` |
+| `CF_KV_DERIVED_SYNC_INTERVAL_HOURS` | Render 派生输出自动同步周期，可显式设为 6 小时 | `24` |
+| `LIVE_MAINTENANCE_INTERVAL_HOURS` | CF 常规直播维护周期，可显式设为 6 小时 | `24` |
 | `DATA_DIR` | 数据存储目录（Docker/本地） | `./data` |
 
 Render 的用户设置（包括直播屏蔽）即时尝试同步远程 KV；派生输出先写本地，
-同一键最多每 6 小时同步一次，每个保留本地数据的实例每天最多同步 120 次。
-未同步的最新值保存在本地 outbox，后续自动补传。CF 的常规直播维护每 6 小时执行一次。
+同一键默认最多每 24 小时同步一次，每个保留本地数据的实例每天最多同步 120 次。
+未同步的最新值保存在本地 outbox，后续自动补传。CF 的常规直播维护默认每 24 小时执行一次。
+手动刷新立即执行，不受常规维护周期限制；屏蔽等用户设置仍即时尝试持久化。
 这些限制不等于账号总额度上限，其他部署实例、用户保存和 CF 聚合仍会占用写入额度。
 
 ## License

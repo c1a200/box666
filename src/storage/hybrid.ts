@@ -16,7 +16,7 @@ const OUTBOX_INDEX_KEY = '__hybrid_outbox_index';
 const OUTBOX_VALUE_PREFIX = '__hybrid_outbox_value:';
 const MAX_OUTBOX_KEYS = 64;
 const DERIVED_SYNC_STATE_KEY = '__hybrid_derived_sync_state';
-const DERIVED_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const DERIVED_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DERIVED_SYNC_DAILY_LIMIT = 120;
 
 function outboxValueKey(key: string): string {
@@ -177,10 +177,14 @@ export class HybridStorage implements Storage {
   private lastDeferredCriticalKey: string | undefined;
   private lastDeferredCriticalAt: string | undefined;
   private derivedSyncState = { day: '', writes: 0, lastByKey: {} as Record<string, number> };
+  private derivedSyncIntervalMs: number;
 
-  constructor(local: Storage, remote: Storage) {
+  constructor(local: Storage, remote: Storage, options: { derivedSyncIntervalHours?: number } = {}) {
     this.local = local;
     this.remote = remote;
+    const hours = options.derivedSyncIntervalHours;
+    this.derivedSyncIntervalMs = typeof hours === 'number' && Number.isInteger(hours) && hours >= 1 && hours <= 24
+      ? hours * 60 * 60 * 1000 : DERIVED_SYNC_INTERVAL_MS;
   }
 
   private isRemoteCoolingDown(): boolean {
@@ -296,7 +300,7 @@ export class HybridStorage implements Storage {
         }
         const eligible = [...this.pendingWrites.entries()].find(([key]) => isCriticalStorageKey(key)
           || (this.derivedSyncState.writes < DERIVED_SYNC_DAILY_LIMIT
-            && now - (this.derivedSyncState.lastByKey[key] || 0) >= DERIVED_SYNC_INTERVAL_MS));
+            && now - (this.derivedSyncState.lastByKey[key] || 0) >= this.derivedSyncIntervalMs));
         if (!eligible) {
           this.scheduleDerivedRetry();
           break;
@@ -413,7 +417,7 @@ export class HybridStorage implements Storage {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       void this.flushRemoteWrites();
-    }, DERIVED_SYNC_INTERVAL_MS);
+    }, this.derivedSyncIntervalMs);
     if (typeof this.retryTimer.unref === 'function') this.retryTimer.unref();
   }
 
@@ -537,7 +541,7 @@ export class HybridStorage implements Storage {
       derivedSyncDailyLimit: DERIVED_SYNC_DAILY_LIMIT,
       derivedSyncWrites: this.derivedSyncState.writes,
       derivedSyncDay: this.derivedSyncState.day,
-      derivedSyncIntervalMs: DERIVED_SYNC_INTERVAL_MS,
+      derivedSyncIntervalMs: this.derivedSyncIntervalMs,
     };
   }
 }

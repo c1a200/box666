@@ -9,7 +9,7 @@ workers_dev = true
 
 [triggers]
 crons = [
-  "*/2 * * * *",  # 分级小批续跑；空闲直播维护每 6 小时一次，聚合按后台计划
+  "*/2 * * * *",  # 分级小批续跑；空闲直播维护默认每 24 小时一次，聚合按后台计划
 ]
 
 [[kv_namespaces]]
@@ -24,3 +24,4 @@ FETCH_TIMEOUT_MS = "5000"   # 抓取配置 JSON 超时（毫秒）
 SPEED_TEST_CONCURRENCY = "8"        # CF 保守并发（Render 可上调）
 SPEED_TEST_BUDGET_MS = "30000"      # CF 单批预算（毫秒，避免超过 Worker 时长上限）
 QUALITY_TIMEZONE = "Asia/Shanghai"  # 质量分级调度时区（IANA 名称）
+# LIVE_MAINTENANCE_INTERVAL_HOURS = "6"  # 显式改为每 6 小时；默认 24

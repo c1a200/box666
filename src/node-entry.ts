@@ -219,7 +219,9 @@ function createStorage(): Storage {
         `[storage] Cloudflare KV sync enabled: namespace ${process.env.CF_KV_NAMESPACE_ID} ` +
         `(Render namespace must differ from Worker namespace)`
       );
-      return new HybridStorage(localStorage, remote);
+      return new HybridStorage(localStorage, remote, {
+        derivedSyncIntervalHours: Number(process.env.CF_KV_DERIVED_SYNC_INTERVAL_HOURS || 24),
+      });
     } catch (err: any) {
       console.error('[storage] Failed to initialize Cloudflare KV sync backend:', err.message);
     }
