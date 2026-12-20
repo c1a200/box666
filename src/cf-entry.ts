@@ -1,7 +1,7 @@
 // Cloudflare Worker 入口
 
 import { createApp } from './routes';
-import { KVStorage } from './storage/kv';
+import { KVStorage, kvWriteQuotaCoolingDown } from './storage/kv';
 import { MemoryCachedStorage, type StorageCache } from './storage/cached';
 import type { Storage } from './storage/interface';
 import { runAggregation } from './aggregator';
@@ -500,6 +500,7 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
+    if (kvWriteQuotaCoolingDown(env.TVBOX_KV)) return;
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
@@ -573,7 +574,7 @@ export default {
     // Frequent ticks only advance active work. Idle maintenance keeps its old
     // hourly frequency so live probes do not multiply KV writes.
     const scheduledAt = new Date(event.scheduledTime || now.getTime());
-    if (scheduledAt.getUTCMinutes() !== 0) return;
+    if (scheduledAt.getUTCMinutes() !== 0 || scheduledAt.getUTCHours() % 6 !== 0) return;
 
     // 没有待执行质量分片时，推进直播正文准备与少量直播测速。
     // 未完成正文预构建的直播入口绝不下发，因此必须先补齐直播分片。

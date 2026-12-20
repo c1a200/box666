@@ -50,5 +50,41 @@ class MemoryStorage {
   }
   assert(JSON.parse(await outageRemote.get('live_distribution')).blockedKeys.includes('blocked-source'),
     'a restarted instance must flush the pending live policy once remote storage recovers');
+
+  const derivedLocal = new MemoryStorage();
+  const derivedRemote = new MemoryStorage();
+  const derived = new HybridStorage(derivedLocal, derivedRemote);
+  await derived.put('merged_config', 'first');
+  for (let attempt = 0; attempt < 20 && await derivedRemote.get('merged_config') !== 'first'; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await derived.put('merged_config', 'second');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert(await derivedRemote.get('merged_config') === 'first'
+    && await derivedLocal.get('merged_config') === 'second',
+  'frequent derived updates must stay local and coalesce instead of rewriting remote KV');
+  const derivedRestart = new HybridStorage(derivedLocal, derivedRemote);
+  await derivedRestart.put('channel_probe_status', '{}');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert(await derivedRemote.get('merged_config') === 'first',
+    'a process restart must retain the derived synchronization interval');
+  await saveLiveDistribution(derivedRestart, { blockedKeys: ['still-critical'] });
+  assert(JSON.parse(await derivedRemote.get('live_distribution')).blockedKeys.includes('still-critical'),
+    'deferred derived output must not block critical user settings');
+
+  const cappedLocal = new MemoryStorage();
+  const cappedRemote = new MemoryStorage();
+  await cappedLocal.put('__hybrid_derived_sync_state', JSON.stringify({
+    day: new Date().toISOString().slice(0, 10), writes: 120, lastByKey: {},
+  }));
+  const capped = new HybridStorage(cappedLocal, cappedRemote);
+  await capped.put('merged_config', 'latest');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert(await cappedRemote.get('merged_config') === null
+    && await cappedLocal.get('merged_config') === 'latest',
+  'derived output must stop synchronizing once the persistent daily budget is exhausted');
+  await saveLiveDistribution(capped, { blockedKeys: ['saved-after-budget'] });
+  assert(JSON.parse(await cappedRemote.get('live_distribution')).blockedKeys.includes('saved-after-budget'),
+    'critical user saves must remain available after the derived budget is exhausted');
   console.log('regression: live block persistence checks passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
