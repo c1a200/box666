@@ -4523,6 +4523,7 @@ async function setLiveMergeMode(mode) {
 
 // ─── 直播源下发（候选池/质量池/下发池）──────────
 let liveDistData = null;
+let liveDistBlockSaving = false;
 let liveDistPolicy = { selectionMode: 'simple', maxSources: -1, maxUrlsPerChannel: 9, bucketLimits: {}, pinnedKeys: [], categoryPinnedKeys: [], blockedKeys: [], attachToRoot: true, attachToAuth: true };
 
 function liveDistCountsText(counts) {
@@ -4715,14 +4716,18 @@ async function saveLiveDistributionPolicy() {
       pinnedKeys: Array.isArray(dist.pinnedKeys) ? dist.pinnedKeys.slice() : [],
       categoryPinnedKeys: Array.isArray(dist.categoryPinnedKeys) ? dist.categoryPinnedKeys.slice() : [],
       blockedKeys: Array.isArray(dist.blockedKeys) ? dist.blockedKeys.slice() : [],
+      attachToRoot: dist.attachToRoot !== false,
+      attachToAuth: dist.attachToAuth !== false,
     };
     const counts = liveDistData.counts || {};
     $('liveDistCounts').textContent = liveDistCountsText(counts);
     syncLiveDistChannelUrlControls();
     if (status) { status.textContent = '✓ ' + t('liveDistSaved'); setTimeout(function(){ status.textContent=''; }, 2500); }
     renderLiveDistribution();
+    return true;
   } catch(e) {
     if (status) { status.textContent = '✗ ' + t('saveFailed'); }
+    return false;
   }
 }
 
@@ -4787,7 +4792,7 @@ function renderLiveDistribution() {
     else if (isCategoryPinned) badges.push('<span style="color:var(--primary)">' + t('liveStatePinnedCategory') + '</span>');
     if (isBlocked) badges.push('<span style="color:var(--red)">' + t('liveStateBlocked') + '</span>');
     if (invalid) badges.push('<span style="color:var(--red)">' + t('liveStateInvalid') + '</span>');
-    else if (e.selected) badges.push('<span style="color:var(--green)">' + t('liveStateSelected') + '</span>');
+    else if (!isBlocked && e.selected) badges.push('<span style="color:var(--green)">' + t('liveStateSelected') + '</span>');
     else badges.push('<span style="color:var(--yellow)">' + t('liveStateExcluded') + '</span>');
     const health = e.health === 'healthy' ? t('liveHealthHealthy') : t('liveHealthUnhealthy');
     const checked = e.checkedAt ? String(e.checkedAt).replace('T',' ').slice(0,16) : '-';
@@ -4813,7 +4818,7 @@ function renderLiveDistribution() {
       + '<td style="padding:4px">' + checked + '</td>'
       + '<td style="padding:4px;text-align:right;white-space:nowrap">'
       + pinActions
-      + '<button class="btn btn-sm" onclick="liveDistToggleBlock(&quot;' + escHtml(e.key) + '&quot;)">' + (isBlocked ? t('liveActionUnblock') : t('liveActionBlock')) + '</button> '
+      + '<button class="btn btn-sm"' + (liveDistBlockSaving ? ' disabled' : '') + ' onclick="liveDistToggleBlock(&quot;' + escHtml(e.key) + '&quot;)">' + (isBlocked ? t('liveActionUnblock') : t('liveActionBlock')) + '</button> '
       + '<button class="btn btn-sm" onclick="liveDistVerify(&quot;' + escHtml(e.key) + '&quot;, this)">' + t('liveActionVerify') + '</button>'
       + '</td>'
       + '</tr>';
@@ -4858,11 +4863,23 @@ async function liveDistVerify(key, btn) {
 }
 
 async function liveDistToggleBlock(key) {
-  const blocked = (liveDistPolicy.blockedKeys || []).slice();
-  const idx = blocked.indexOf(key);
-  if (idx >= 0) blocked.splice(idx, 1); else blocked.push(key);
-  liveDistPolicy.blockedKeys = blocked;
-  await saveLiveDistributionPolicy();
+  if (liveDistBlockSaving) return;
+  liveDistBlockSaving = true;
+  const previous = (liveDistPolicy.blockedKeys || []).slice();
+  try {
+    const blocked = previous.slice();
+    const idx = blocked.indexOf(key);
+    if (idx >= 0) blocked.splice(idx, 1); else blocked.push(key);
+    liveDistPolicy.blockedKeys = blocked;
+    renderLiveDistribution();
+    if (!await saveLiveDistributionPolicy()) {
+      liveDistPolicy.blockedKeys = previous;
+      await loadLiveDistribution();
+    }
+  } finally {
+    liveDistBlockSaving = false;
+    renderLiveDistribution();
+  }
 }
 
 // ─── 合并报告 ───────────

@@ -42,6 +42,9 @@ jobs:
       - name: Check CF quality scheduling
         run: npm run check:cf-quality
 
+      - name: Check live blocking UI
+        run: npm run check:live-block-ui
+
       - name: Check optional Render proxy upstream
         id: render-proxy
         env:

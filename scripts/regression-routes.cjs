@@ -1937,6 +1937,90 @@ async function readSites(response) {
     assert((await authRenderLive.text()) === renderLiveText,
       'root and auth separated links must use identical runtime text and source ordering');
 
+    for (const platform of ['cf', 'node']) {
+      const blockedLive = makeApp({
+        mergedConfig: modeConfig, liveMergeMode: 'separated', liveProxyManifest: manifest,
+        channelCandidateUrls: modeCandidatePool, channelSpeedMap: modeChannelSpeedMap,
+        liveTextByKey: {
+          abc12345: 'News,#genre#\nCCTV1,https://live.example/cctv.m3u',
+          def67890: 'News,#genre#\n湖南卫视,https://live.example/hunan.m3u',
+        },
+        config: { platform, baseUrlMode: 'request' },
+      });
+      const initial = await blockedLive.app.request('https://box.example/live/abc12345');
+      assert((await initial.text()).includes('cctv.m3u'), 'live block fixture must start with a playable source');
+      const saved = await blockedLive.app.request('https://box.example/admin/live-distribution', {
+        method: 'PUT', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ blockedKeys: ['abc12345'] }),
+      });
+      const savedBody = await saved.json();
+      assert(saved.status === 200 && savedBody.distribution.blockedKeys.includes('abc12345')
+        && savedBody.entries.find((entry) => entry.key === 'abc12345').selected === false,
+      'live source block must be saved and reflected in the admin selection');
+      const originalCaches = globalThis.caches;
+      let cacheReads = 0;
+      globalThis.caches = { default: {
+        match: async () => { cacheReads++; return new Response('News,#genre#\nOld advert,https://old.example/ad'); },
+        put: async () => {}, delete: async () => true,
+      } };
+      try {
+        for (const path of ['/live/abc12345', '/lives/abc12345', '/auth/code-a/live/abc12345', '/auth/code-a/lives/abc12345']) {
+          const response = await blockedLive.app.request('https://box.example' + path);
+          assert(response.status === 200 && await response.text() === ''
+            && response.headers.get('x-live-source-state') === 'blocked'
+            && response.headers.get('cache-control') === 'no-store',
+          'all old direct/auth live links must reject a blocked source before returning cached content: ' + path);
+        }
+        assert(cacheReads === 0, 'blocked source requests must never read the old edge cache');
+      } finally {
+        if (originalCaches === undefined) delete globalThis.caches;
+        else globalThis.caches = originalCaches;
+      }
+      const root = await readConfig(await blockedLive.app.request('https://box.example/'));
+      assert(root.lives.length === 1 && !JSON.stringify(root.lives).includes('abc12345'),
+        'blocked sources must disappear from new client configurations');
+      const aggregate = await (await blockedLive.app.request('https://box.example/live')).text();
+      assert(!aggregate.includes('cctv.m3u') && aggregate.includes('hunan.m3u'),
+        'the rebuilt aggregate must remove the blocked source while retaining other sources');
+
+      await blockedLive.app.request('https://box.example/admin/live-distribution', {
+        method: 'PUT', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ blockedKeys: [] }),
+      });
+      const restored = await blockedLive.app.request('https://box.example/live/abc12345');
+      assert((await restored.text()).includes('cctv.m3u'), 'unblocking must restore existing prebuilt source text');
+      const editorBlock = await blockedLive.app.request('https://box.example/admin/blacklist', {
+        method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'lives', id: 'https://live.example/a.m3u' }),
+      });
+      assert(editorBlock.status === 200 && (await blockedLive.storage.get('live_distribution')).includes('abc12345'),
+        'config-editor source URL blocks must be synchronized with live source-key blocks');
+      assert(await (await blockedLive.app.request('https://box.example/live/abc12345')).text() === '',
+        'config-editor blocks must also revoke previously distributed direct source links');
+      await blockedLive.app.request('https://box.example/admin/blacklist', {
+        method: 'DELETE', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'lives', id: 'https://live.example/a.m3u' }),
+      });
+      assert((await (await blockedLive.app.request('https://box.example/live/abc12345')).text()).includes('cctv.m3u'),
+        'config-editor restore must undo its source-key block');
+    }
+
+    const sharedStream = 'https://live.example/shared.m3u';
+    const sharedLiveBlock = makeApp({
+      mergedConfig: modeConfig, liveMergeMode: 'merged', liveProxyManifest: manifest,
+      liveDistribution: { blockedKeys: ['abc12345'] },
+      channelCandidateUrls: { version: 1, groups: [{ group: 'News', channels: [
+        { name: 'Advert channel', urls: [sharedStream + '$测试直播A#abc12345'] },
+        { name: 'News channel', urls: [sharedStream + '$测试直播B#def67890'] },
+      ] }] },
+      liveTextByKey: { def67890: 'News,#genre#\nNews channel,' + sharedStream },
+      channelSpeedMap: { [sharedStream]: { speedMs: 100, kind: 'm3u8', verification: 'media', probeVersion: CURRENT_PROBE_VERSION } },
+      config: { platform: 'node', baseUrlMode: 'request' },
+    });
+    const sharedText = await (await sharedLiveBlock.app.request('https://box.example/live')).text();
+    assert(!sharedText.includes('Advert channel') && sharedText.includes('News channel'),
+      'a shared bare URL must not bring back a channel explicitly labeled with a blocked source');
+
     const renderMerged = makeApp({
       mergedConfig: modeConfig,
       liveMergeMode: 'merged',

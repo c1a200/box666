@@ -24,6 +24,7 @@
     "check:render-proxy": "node scripts/regression-render-edge-proxy.cjs",
     "check:deploy": "node scripts/regression-deploy.cjs",
     "check:live": "node scripts/regression-live-manifest.cjs",
+    "check:live-block-ui": "node scripts/regression-live-block-ui.cjs",
     "check:dirty": "node scripts/regression-dirty-marker.cjs",
     "check:channel-quality": "node scripts/regression-channel-quality.cjs",
     "audit:sources": "node scripts/audit-delivered-sources.cjs"

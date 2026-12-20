@@ -3061,10 +3061,16 @@ export function createApp(deps: AppDeps): Hono {
       // Keep cache version independent of client auth prefixes; cache the root form only.
       // Cache keys include the manifest revision so a source that becomes blocked or
       // loses its prebuilt text cannot be served from an older cache entry.
-      const [manifestRaw, runtimeRevisionRaw] = await Promise.all([
+      const [manifestRaw, runtimeRevisionRaw, distribution] = await Promise.all([
         storage.get(KV_LIVE_PROXY_MANIFEST),
         storage.get(KV_LIVE_RUNTIME_TXT_VERSION),
+        loadLiveDistribution(storage),
       ]);
+      // Old client URLs and edge cache entries must obey the same explicit
+      // source blocks as root/auth configs and the aggregated live output.
+      if ((distribution.blockedKeys || []).includes(key)) {
+        return emptyLiveSourceResponse('blocked');
+      }
       const manifest = parseLiveProxyManifest(manifestRaw);
       const manifestEntry = manifest?.entries.find((item) => item.key === key);
       const canDistributeManifestEntry = Boolean(manifestEntry && isLiveProxyEntryDistributable(manifestEntry));
@@ -3074,7 +3080,8 @@ export function createApp(deps: AppDeps): Hono {
       // 测速表变化会推动统一输出重建并更新 runtime 版本；把它与清单修订号一起
       // 放入缓存键，确保成功/失败状态变化后不会继续命中旧的已筛文本。
       const runtimeRevision = runtimeRevisionRaw || 'none';
-      const cacheRevision = `filter-${LIVE_SOURCE_FILTER_VERSION}:${runtimeRevision}:${manifestRevision}`;
+      const policyRevision = distribution.updatedAt || JSON.stringify(toLiveDistributionPolicy(distribution));
+      const cacheRevision = `filter-${LIVE_SOURCE_FILTER_VERSION}:${runtimeRevision}:${manifestRevision}:${policyRevision}`;
       const cacheKey = cache
         ? new Request(`https://live-cache.internal/live/${encodeURIComponent(key)}?v=${encodeURIComponent(cacheRevision)}`)
         : null;
@@ -3116,10 +3123,7 @@ export function createApp(deps: AppDeps): Hono {
 
       // 单源预构建文本只是候选池，不能直接下发。它与 /live 使用同一套
       // 当前 probeVersion、验真优先、后备保护、失败剔除、质量排序和条数上限。
-      const [distribution, channelSpeedMap] = await Promise.all([
-        loadLiveDistribution(storage),
-        loadChannelSpeedMap(storage),
-      ]);
+      const channelSpeedMap = await loadChannelSpeedMap(storage);
       const channelLimit = toLiveDistributionPolicy(distribution).maxUrlsPerChannel;
       const verifiedGroups = applyChannelSpeedToGroups(
         parseLiveGroupsFromTxt(prebuilt),
@@ -4042,6 +4046,7 @@ export function createApp(deps: AppDeps): Hono {
       list.push(id);
     }
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist([id], true);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4081,6 +4086,7 @@ export function createApp(deps: AppDeps): Hono {
       }
     }
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist(ids, true);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4142,6 +4148,7 @@ export function createApp(deps: AppDeps): Hono {
     }
 
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist(ids, false);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4180,6 +4187,7 @@ export function createApp(deps: AppDeps): Hono {
       blacklist.regexLiveBlockOverrides = [...liveOverrideSet];
     }
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist([id], false);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4187,6 +4195,28 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // ─── 黑名单变更后实时 patch merged_config ──────────────
+  async function syncLiveBlacklist(ids: string[], blocked: boolean): Promise<void> {
+    const sources = await listAllLiveProxyEntries(storage);
+    const identifiers = new Set(ids);
+    const pointerKeys = new Set<string>();
+    for (const id of ids) {
+      try {
+        const match = new URL(id, 'https://live.internal').pathname.match(/\/(?:auth\/[^/]+\/)?lives?\/([^/]+)\/?$/);
+        if (match) pointerKeys.add(decodeURIComponent(match[1]));
+      } catch { /* Ignore malformed historical pointers. */ }
+    }
+    const matchingKeys = sources.filter((source) => identifiers.has(source.url)
+      || identifiers.has(source.key) || pointerKeys.has(source.key)).map((source) => source.key);
+    if (matchingKeys.length === 0) return;
+    const current = await loadLiveDistribution(storage);
+    const keys = new Set(current.blockedKeys || []);
+    for (const key of matchingKeys) {
+      if (blocked) keys.add(key); else keys.delete(key);
+    }
+    await saveLiveDistribution(storage, { blockedKeys: [...keys] });
+    await rebuildLiveOutputSafe('live-blacklist-change');
+  }
+
   async function patchMergedConfig(): Promise<void> {
     const fullRaw = await storage.get(KV_MERGED_CONFIG_FULL);
     if (!fullRaw) return;
