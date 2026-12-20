@@ -45,6 +45,9 @@ jobs:
       - name: Check live blocking UI
         run: npm run check:live-block-ui
 
+      - name: Check live blocking persistence
+        run: npm run check:live-block-persistence
+
       - name: Check optional Render proxy upstream
         id: render-proxy
         env:

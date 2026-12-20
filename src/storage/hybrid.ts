@@ -28,6 +28,7 @@ export const CRITICAL_STORAGE_KEYS = new Set<string>([
   'source_url_blacklist',
   'maccms_sources',
   'live_sources',
+  'live_distribution',
   'name_transform',
   'client_auth_distribution',
   'site_upstream_map',
