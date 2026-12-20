@@ -1,0 +1,113 @@
+const fs = require('fs');
+const path = require('path');
+const { buildSync } = require('esbuild');
+
+const root = path.resolve(__dirname, '..');
+const outDir = path.join(root, '.tmp-regression-build');
+fs.mkdirSync(outDir, { recursive: true });
+const outfile = path.join(outDir, 'cf-quality.cjs');
+buildSync({ entryPoints: [path.join(root, 'src/cf-entry.ts')], bundle: true,
+  platform: 'node', target: 'node18', format: 'cjs', outfile });
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+class MemoryKV {
+  constructor(seed) { this.data = new Map(Object.entries(seed)); }
+  async get(key) { return this.data.get(key) ?? null; }
+  async put(key, value) { this.data.set(key, value); }
+}
+
+function fixture() {
+  const plugins = Array.from({ length: 14 }, (_, index) => ({ key: 'plugin-' + index,
+    name: 'Plugin ' + index, type: 3, api: 'csp_Test', searchable: 1,
+    jar: 'https://jar.example/' + index + '.jar' }));
+  const apis = Array.from({ length: 6 }, (_, index) => ({ key: 'api-' + index,
+    name: 'API ' + index, type: 1, api: 'https://api.example/' + index, searchable: 1 }));
+  const sites = [...plugins, ...apis];
+  const entries = sites.map((site) => ({ key: site.key, name: site.name,
+    grade: site.type === 3 ? 'untestable' : 'transient', result: 'not_probed',
+    speedMs: null, consecutiveFailures: 0,
+    ...(site.key === 'plugin-13' ? { jarProbeResult: 'ok', jarProbedAt: new Date().toISOString(),
+      jarSpeedMs: 123, jarHttpStatus: 200, jarZipValid: true } : {}) }));
+  const kv = new MemoryKV({
+    search_quality_candidates: JSON.stringify({ sites }),
+    search_quality_pool: JSON.stringify({ updatedAt: new Date().toISOString(), entries }),
+    search_quality_status: JSON.stringify({ state: 'running', mode: 'full', cursor: 0,
+      processed: 0, total: sites.length, startedAt: new Date().toISOString() }),
+    merged_config: JSON.stringify({ sites, lives: [] }),
+    last_update: new Date().toISOString(), cron_interval: '1440', cron_time: '00:00',
+    live_prepare_inputs: JSON.stringify({ updatedAt: new Date().toISOString(), signature: 'pending',
+      sourceCount: 1, sources: [{ name: 'Pending live', url: 'https://live.example/list.txt' }] }),
+  });
+  delete require.cache[require.resolve(outfile)];
+  const worker = require(outfile).default;
+  const tasks = [];
+  const ctx = { waitUntil(promise) { tasks.push(promise); } };
+  return { worker, kv, ctx, tasks, env: { TVBOX_KV: kv, ADMIN_TOKEN: 'test-token' } };
+}
+
+(async () => {
+  const originalFetch = global.fetch;
+  try {
+    const calls = [];
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    global.fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      calls.push(url);
+      if (url.hostname === 'api.example') return new Response('{"list":[{"vod_id":1}]}');
+      if (url.hostname === 'jar.example') return new Response(emptyZip);
+      throw new Error('unexpected network request to ' + url.hostname);
+    };
+
+    const scheduled = fixture();
+    await scheduled.worker.scheduled({}, scheduled.env, scheduled.ctx);
+    await Promise.all(scheduled.tasks);
+    const status = JSON.parse(await scheduled.kv.get('search_quality_status'));
+    const pool = JSON.parse(await scheduled.kv.get('search_quality_pool'));
+    assert(status.cursor === 8 && status.processed === 8, 'CF tick must advance exactly one small chunk');
+    assert(pool.entries.filter((entry) => entry.grade === 'excellent').length === 6,
+      'CF must probe ordinary APIs before client plugins and recover successful grades');
+    assert(calls.filter((url) => url.hostname === 'jar.example').length === 2,
+      'a quality chunk must not download JARs belonging to the rest of the pool');
+    assert(calls.every((url) => url.hostname !== 'live.example'),
+      'pending live preparation must not consume the quality invocation budget');
+    const untouched = pool.entries.find((entry) => entry.key === 'plugin-13');
+    assert(untouched.jarProbeResult === 'ok' && untouched.jarSpeedMs === 123,
+      'partial grading must preserve JAR evidence outside the current chunk');
+
+    calls.length = 0;
+    const manual = fixture();
+    const request = () => new Request('https://worker.example/admin/quality/run?mode=full', {
+      method: 'POST', headers: { Authorization: 'Bearer test-token' },
+    });
+    const responses = await Promise.all([
+      manual.worker.fetch(request(), manual.env, manual.ctx),
+      manual.worker.fetch(request(), manual.env, manual.ctx),
+    ]);
+    const bodies = await Promise.all(responses.map((response) => response.json()));
+    assert(bodies.every((body) => body.success && body.resumed && !body.alreadyRunning),
+      'manual CF requests must resume a pending run rather than refuse to advance it');
+    await Promise.all(manual.tasks);
+    assert(JSON.parse(await manual.kv.get('search_quality_status')).cursor === 8 && calls.length === 8,
+      'concurrent manual requests must share one active quality chunk');
+
+    const limited = fixture();
+    const priorPool = JSON.parse(await limited.kv.get('search_quality_pool'));
+    priorPool.entries = priorPool.entries.map((entry) => entry.key.startsWith('api-')
+      ? { ...entry, grade: 'good', result: 'ok', speedMs: 1500 } : entry);
+    await limited.kv.put('search_quality_pool', JSON.stringify(priorPool));
+    global.fetch = async () => { throw new Error('Too many subrequests.'); };
+    await limited.worker.scheduled({}, limited.env, limited.ctx);
+    await Promise.all(limited.tasks);
+    const retained = JSON.parse(await limited.kv.get('search_quality_pool'));
+    assert(retained.entries.filter((entry) => entry.key.startsWith('api-'))
+      .every((entry) => entry.grade === 'good' && entry.consecutiveFailures === 0),
+    'Worker request limits must not turn healthy sources into source failures');
+  } finally {
+    global.fetch = originalFetch;
+  }
+  console.log('regression: CF quality chunk recovery checks passed');
+})().catch((error) => { console.error(error); process.exitCode = 1; });

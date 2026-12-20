@@ -1296,15 +1296,15 @@ export function createApp(deps: AppDeps): Hono {
         return true;
       });
       if (rootStrictHealthy && startupSites.length === 0) {
-        const temporaryFailureKeys = new Set((qualityPool?.entries || [])
-          .filter((entry) => entry.grade === 'transient' || entry.grade === 'timeout')
+        const manualFallbackKeys = new Set((qualityPool?.entries || [])
+          .filter((entry) => isServerVerifiedGrade(entry.grade) || entry.grade === 'transient' || entry.grade === 'timeout')
           .map((entry) => entry.key));
         // A platform-wide probe failure must not erase the root config. Keep
         // only a few ordinary fallbacks and avoid automatic quick searches.
         startupSites = byStartupQuality(sitesWithOriginalQuickSearch.filter((site) => (
           (site.type === 0 || site.type === 1)
           && site.searchable === 1
-          && temporaryFailureKeys.has(site.key)
+          && manualFallbackKeys.has(site.key)
         ))).slice(0, 3).map((site) => ({ ...site, quickSearch: 0 }));
       }
     }
@@ -2384,7 +2384,7 @@ export function createApp(deps: AppDeps): Hono {
     const parsers = numberOrNull(parseReport?.parseKept);
     const poolKeys = qualityPoolKeysFromPool(snapshot);
     const actualPoolEntries = snapshot?.entries.filter((entry) => poolKeys.has(entry.key)) || [];
-    const actualServerVerifiedPool = actualPoolEntries.filter((entry) => entry.grade !== 'untestable').length;
+    const actualServerVerifiedPool = actualPoolEntries.filter((entry) => isServerVerifiedGrade(entry.grade)).length;
     const actualClientFallbackPool = actualPoolEntries.filter((entry) => entry.grade === 'untestable').length;
     const actualQualityPoolCount = snapshot ? actualPoolEntries.length : null;
 
@@ -2470,11 +2470,11 @@ export function createApp(deps: AppDeps): Hono {
     const startedAt = status.startedAt ? Date.parse(status.startedAt) : Number.NaN;
     const staleRunning = status.state === 'running'
       && (!Number.isFinite(startedAt) || Date.now() - startedAt > 30 * 60 * 1000);
-    if (status.state === 'running' && !staleRunning) {
+    if (status.state === 'running' && !staleRunning && config.platform !== 'cf') {
       return c.json({ success: true, alreadyRunning: true, status });
     }
-    const resuming = staleRunning;
-    const runningStatus = await updateQualityStatus(storage, resuming
+    const resuming = staleRunning || (config.platform === 'cf' && status.state === 'running');
+    const runningStatus = config.platform === 'cf' && resuming && !staleRunning ? status : await updateQualityStatus(storage, resuming
       ? {
           state: 'running',
           mode: status.mode || mode,

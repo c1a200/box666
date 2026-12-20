@@ -17,7 +17,7 @@ import type {
 } from './types';
 import type { Storage } from '../storage/interface';
 import { batchSiteSpeedTest, isSiteProbeable, type SiteProbeResult } from './speedtest';
-import { probeJarHealth, applyJarProbeToEntry, isRemoteJarSite, resolveProbeJarSource, type JarProbeResult } from './jar-health';
+import { probeJarHealth, previousJarProbe, applyJarProbeToEntry, isRemoteJarSite, resolveProbeJarSource, type JarProbeResult } from './jar-health';
 import { isInvalidProbeFailure } from './probe-classification';
 import { classifySearchSource } from './search-quota';
 import { calculateQualityScore, compareQualityEntries, normalizeQualityGrade, qualityConfidenceForEntry, qualityScoreForEntry } from './quality-ranking';
@@ -747,6 +747,7 @@ export async function runQualityGrading(
     budgetMs?: number;
     deep?: boolean;
     probeMap?: Map<string, SiteProbeResult>;
+    probeJars?: boolean;
     healthMap?: SiteHealthMap;
     globalSpider?: string;
     markRun?: boolean;
@@ -786,7 +787,9 @@ export async function runQualityGrading(
 
   const healthMap = options.healthMap ?? await loadHealthMap(storage);
   const globalSpider = await resolveProbeJarSource(storage, options.globalSpider);
-  const jarProbeMap = await probeJarHealth(storage, allSearchable, previousEntries, globalSpider);
+  const jarProbeMap = options.probeJars === false
+    ? new Map<string, JarProbeResult>()
+    : await probeJarHealth(storage, allSearchable, previousEntries, globalSpider);
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, globalSpider);
   const hasFreshEvidence = hasFreshSiteProbe(probeMap)
     || hasFreshJarProbe(jarProbeMap, previousEntries);
@@ -837,7 +840,7 @@ function buildQualityEntries(
         qualityConfidence: 0.25,
         category: classifySearchSource(site),
       };
-      const jarProbe = jarProbeMap.get(site.key);
+      const jarProbe = jarProbeMap.get(site.key) || previousJarProbe(previousEntries.get(site.key)) || undefined;
       if (jarProbe) {
         entry.jarProbeResult = jarProbe.result;
         if (jarProbe.result === 'ok') {
@@ -1050,6 +1053,7 @@ export async function runQualityGradingChunk(
   requestedMode: SearchQualityRunMode = 'candidate',
   timezone = QUALITY_TIMEZONE,
   globalSpider?: string,
+  options: { prioritizeProbeable?: boolean } = {},
 ): Promise<{ done: boolean; cursor: number; processed: number; targetTotal: number; mode: SearchQualityRunMode; snapshot?: SearchQualitySnapshot }> {
   const allSearchable = collectSearchableSites(sites);
   const previous = await loadQualityPool(storage);
@@ -1060,10 +1064,13 @@ export async function runQualityGradingChunk(
     mode = 'full';
     target = allSearchable;
   }
+  if (options.prioritizeProbeable) {
+    target = [...target.filter(isSiteProbeable), ...target.filter((site) => !isSiteProbeable(site))];
+  }
   const resolvedGlobalSpider = await resolveProbeJarSource(storage, globalSpider);
   const start = Math.max(0, Math.floor(cursor));
   if (start >= target.length) {
-    const entries = buildQualityEntries(allSearchable, new Map(), previousEntries, await loadHealthMap(storage), await probeJarHealth(storage, allSearchable, previousEntries, resolvedGlobalSpider), resolvedGlobalSpider);
+    const entries = buildQualityEntries(allSearchable, new Map(), previousEntries, await loadHealthMap(storage), new Map(), resolvedGlobalSpider);
     const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable, previous?.updatedAt || '');
     await persistQualitySnapshot(storage, snapshot);
     await persistQualityCandidates(storage, allSearchable);
@@ -1074,7 +1081,7 @@ export async function runQualityGradingChunk(
   const batch = target.slice(start, start + Math.max(1, batchSize));
   const probeMap = await batchSiteSpeedTest(batch, 3000, false, 6, 25000);
   const healthMap = await loadHealthMap(storage);
-  const jarProbeMap = await probeJarHealth(storage, allSearchable, previousEntries, resolvedGlobalSpider);
+  const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider);
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, resolvedGlobalSpider);
   const hasFreshEvidence = hasFreshSiteProbe(probeMap)
     || hasFreshJarProbe(jarProbeMap, previousEntries);

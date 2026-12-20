@@ -375,6 +375,15 @@ async function readSites(response) {
     const full = await readSites(await app.request('https://box.example/config-full.json'));
     assert(full.filter((site) => site.key.startsWith('temporary-')).length === 6,
       'empty-root recovery must not truncate the full fallback config');
+    const recovered = makeApp({
+      mergedConfig: { sites: fallbackSites, lives: [] },
+      qualityPool: { ...pool, entries: pool.entries.map((entry, index) => index === 0
+        ? { ...entry, grade: 'excellent', result: 'ok', speedMs: 100, consecutiveFailures: 0, failureKind: undefined }
+        : entry) },
+    });
+    const recoveredRoot = await readSites(await recovered.app.request('https://box.example/'));
+    assert(recoveredRoot.length === 3 && recoveredRoot[0].key === 'temporary-0' && recoveredRoot[0].quickSearch === 0,
+      'verified manual sources must replace failed fallbacks without overriding an explicit quick-search opt-out');
 
     const blocked = makeApp({
       mergedConfig: { sites: fallbackSites.slice(1), lives: [] },

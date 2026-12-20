@@ -18,6 +18,7 @@
     "check:admin": "node scripts/check-admin-inline-scripts.js",
     "check:jar": "node scripts/regression-jar-proxy.cjs",
     "check:quality": "node scripts/regression-quality-pool.cjs",
+    "check:cf-quality": "node scripts/regression-cf-quality.cjs",
     "check:routes": "node scripts/regression-routes.cjs",
     "check:edge-cache": "node scripts/regression-config-edge-cache.cjs",
     "check:render-proxy": "node scripts/regression-render-edge-proxy.cjs",

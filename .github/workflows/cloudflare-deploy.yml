@@ -39,6 +39,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Check CF quality scheduling
+        run: npm run check:cf-quality
+
       - name: Check optional Render proxy upstream
         id: render-proxy
         env:
