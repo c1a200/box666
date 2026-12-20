@@ -69,6 +69,7 @@ function fixture(legacyCursor = 0) {
     const pool = JSON.parse(await scheduled.kv.get('search_quality_pool'));
     assert(status.cursor === 8 && status.processed === 8,
       'CF tick must restart a legacy cursor before advancing the new ordered chunk');
+    assert(scheduled.kv.putCalls <= 4, 'the first quality chunk must keep KV writes bounded');
     assert(pool.entries.filter((entry) => entry.grade === 'excellent').length === 6,
       'CF must probe ordinary APIs before client plugins and recover successful grades');
     assert(calls.filter((url) => url.hostname === 'jar.example').length === 2,

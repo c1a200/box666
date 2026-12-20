@@ -1010,6 +1010,7 @@ export async function beginQualityRun(
   total = 0,
   batchSize = 0,
   mode: SearchQualityRunMode = 'candidate',
+  probeVersion?: number,
 ): Promise<SearchQualityStatus> {
   return updateQualityStatus(storage, {
     state: 'running',
@@ -1021,6 +1022,7 @@ export async function beginQualityRun(
     cursor: 0,
     batchSize,
     error: undefined,
+    ...(probeVersion === undefined ? {} : { probeVersion }),
   });
 }
 

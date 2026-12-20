@@ -82,6 +82,7 @@ function buildConfig(env: CfEnv): AppConfig {
 }
 
 const QUALITY_CHUNK_SIZE = 8;
+const QUALITY_PROBE_VERSION = 2;
 let qualityChunkInFlight: Promise<void> | null = null;
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
@@ -413,14 +414,16 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
   if (!resuming && !requestedMode && !dueMode) return;
   const mode: SearchQualityRunMode = requestedMode
     || (resuming && status.mode ? status.mode : (dueMode || 'candidate'));
-  const compatibleCursor = resuming && status.batchSize === QUALITY_CHUNK_SIZE;
+  const compatibleCursor = resuming && status.batchSize === QUALITY_CHUNK_SIZE
+    && status.probeVersion === QUALITY_PROBE_VERSION;
   const cursor = compatibleCursor ? (status.cursor || 0) : 0;
   if (!compatibleCursor) {
     // 新的一轮：重置游标和进度后再取回状态，避免沿用上一轮的 processed
     // 把“刚开始”误报成“已接近完成”。
-    status = await beginQualityRun(storage, sites.length, QUALITY_CHUNK_SIZE, mode);
+    status = await beginQualityRun(storage, sites.length, QUALITY_CHUNK_SIZE, mode, QUALITY_PROBE_VERSION);
   }
-  await updateQualityStatus(storage, { state: 'running', mode, cursor, batchSize: QUALITY_CHUNK_SIZE });
+  await updateQualityStatus(storage, { state: 'running', mode, cursor, batchSize: QUALITY_CHUNK_SIZE,
+    probeVersion: QUALITY_PROBE_VERSION });
   let globalSpider: string | undefined;
   const mergedConfigRaw = await storage.get(KV_MERGED_CONFIG);
   if (mergedConfigRaw) {
