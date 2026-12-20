@@ -19,7 +19,7 @@ class MemoryKV {
   async put(key, value) { this.data.set(key, value); }
 }
 
-function fixture() {
+function fixture(legacyCursor = 0) {
   const plugins = Array.from({ length: 14 }, (_, index) => ({ key: 'plugin-' + index,
     name: 'Plugin ' + index, type: 3, api: 'csp_Test', searchable: 1,
     jar: 'https://jar.example/' + index + '.jar' }));
@@ -34,7 +34,7 @@ function fixture() {
   const kv = new MemoryKV({
     search_quality_candidates: JSON.stringify({ sites }),
     search_quality_pool: JSON.stringify({ updatedAt: new Date().toISOString(), entries }),
-    search_quality_status: JSON.stringify({ state: 'running', mode: 'full', cursor: 0,
+    search_quality_status: JSON.stringify({ state: 'running', mode: 'full', cursor: legacyCursor, batchSize: 40,
       processed: 0, total: sites.length, startedAt: new Date().toISOString() }),
     merged_config: JSON.stringify({ sites, lives: [] }),
     last_update: new Date().toISOString(), cron_interval: '1440', cron_time: '00:00',
@@ -62,12 +62,13 @@ function fixture() {
       throw new Error('unexpected network request to ' + url.hostname);
     };
 
-    const scheduled = fixture();
+    const scheduled = fixture(8);
     await scheduled.worker.scheduled({}, scheduled.env, scheduled.ctx);
     await Promise.all(scheduled.tasks);
     const status = JSON.parse(await scheduled.kv.get('search_quality_status'));
     const pool = JSON.parse(await scheduled.kv.get('search_quality_pool'));
-    assert(status.cursor === 8 && status.processed === 8, 'CF tick must advance exactly one small chunk');
+    assert(status.cursor === 8 && status.processed === 8,
+      'CF tick must restart a legacy cursor before advancing the new ordered chunk');
     assert(pool.entries.filter((entry) => entry.grade === 'excellent').length === 6,
       'CF must probe ordinary APIs before client plugins and recover successful grades');
     assert(calls.filter((url) => url.hostname === 'jar.example').length === 2,

@@ -413,8 +413,9 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
   if (!resuming && !requestedMode && !dueMode) return;
   const mode: SearchQualityRunMode = requestedMode
     || (resuming && status.mode ? status.mode : (dueMode || 'candidate'));
-  const cursor = resuming ? (status.cursor || 0) : 0;
-  if (!resuming) {
+  const compatibleCursor = resuming && status.batchSize === QUALITY_CHUNK_SIZE;
+  const cursor = compatibleCursor ? (status.cursor || 0) : 0;
+  if (!compatibleCursor) {
     // 新的一轮：重置游标和进度后再取回状态，避免沿用上一轮的 processed
     // 把“刚开始”误报成“已接近完成”。
     status = await beginQualityRun(storage, sites.length, QUALITY_CHUNK_SIZE, mode);
