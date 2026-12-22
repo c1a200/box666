@@ -292,24 +292,6 @@ async function rebuildPreparedLiveOutput(
   };
 }
 
-async function recordDeferredPrepareReport(
-  storage: Storage,
-  sources: readonly LiveSourceInput[],
-  state: LivePrepareState,
-  readyEntries: LiveProxyManifestEntry[],
-): Promise<void> {
-  await storage.put(KV_LIVE_MERGE_REPORT, JSON.stringify({
-    updatedAt: new Date().toISOString(),
-    mode: (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated',
-    platform: 'cloudflare',
-    sources: sources.length,
-    prepare: state,
-    textReady: readyEntries.length,
-    distributable: readyEntries.length,
-    rebuildDeferred: true,
-  }));
-}
-
 /**
  * 读取持久化输入清单并推进一个分片，然后把本批成功文本立即接入统一
  * 候选树与运行时输出。这个函数不参与聚合主流程，避免下载直播源把
@@ -386,7 +368,8 @@ export async function runLivePrepareChunk(
   });
   const readyEntries = await listLiveProxyEntries(storage);
   if (options.deferRebuild) {
-    await recordDeferredPrepareReport(storage, sources, state, readyEntries);
+    // 中间分片只写 live_prepare_state（恢复游标必需）；诊断报告等 complete
+    // 后由 rebuildPreparedLiveOutput 写一次，避免每批都因新时间戳多一次 PUT。
     return {
       state,
       readyEntries,

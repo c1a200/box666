@@ -1,7 +1,11 @@
 // Cloudflare Worker 入口
 
 import { createApp } from './routes';
-import { KVStorage, kvWriteQuotaCoolingDown } from './storage/kv';
+import {
+  KVStorage,
+  isKVWriteQuotaCoolingDown,
+  registerDefaultKVWriteQuotaControl,
+} from './storage/kv';
 import { MemoryCachedStorage, type StorageCache } from './storage/cached';
 import type { Storage } from './storage/interface';
 import { runAggregation } from './aggregator';
@@ -190,11 +194,6 @@ async function readAggregationStatus(storage: Storage): Promise<AggregationStatu
       ) {
         const stale = staleAggregationStatus(inMemory as AggregationStatusResult, now);
         liveAggregationStatus.set(key, stale);
-        try {
-          await storage.put(key, JSON.stringify(stale));
-        } catch {
-          // 状态落盘失败不影响返回清理后的状态。
-        }
         return { ...stale };
       }
       liveAggregationStatus.set(key, inMemory);
@@ -221,11 +220,6 @@ async function readAggregationStatus(storage: Storage): Promise<AggregationStatu
       if (!Number.isFinite(activityAt) || now - activityAt >= AGGREGATION_STALE_MS) {
         const stale = staleAggregationStatus(persisted, now);
         liveAggregationStatus.set(key, stale);
-        try {
-          await storage.put(key, JSON.stringify(stale));
-        } catch {
-          // 状态落盘失败不影响返回清理后的状态。
-        }
         return { ...stale };
       }
       liveAggregationStatus.set(key, persisted);
@@ -329,7 +323,9 @@ async function runAggregationTracked(
       message: `Aggregation is running (phase: ${phase.phase || 'running'})`,
       lastResult: liveAggregationStatus.get(statusKey)?.lastResult ?? null,
     };
-    void writeAggregationStatus(storage, live);
+    // 运行中的 phase / elapsedMs 只保存在实例内存，供状态查询实时展示。
+    // 只有开始、结束、失败才需要写 KV，30 秒一次的心跳不能消耗写额度。
+    liveAggregationStatus.set(statusKey, live);
   }, AGGREGATION_HEARTBEAT_MS);
 
   try {
@@ -408,7 +404,8 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
     console.log('[quality] No candidate sites; run aggregation first');
     // 不推进计划：候选站点要等一次聚合才会写入，提前推进会让本轮计划
     // 被“空跑”消耗掉，用户要再等一整天。保持到期状态，下个 tick 重试。
-    await finishQualityRun(storage, 0, 0, false, 'candidate', timezone);
+    // 这里也不能写状态：每次写入都会生成新的 finishedAt，导致空转期间
+    // 每两分钟一次 PUT，单日就足以耗尽免费 KV 配额。
     return;
   }
   const resuming = status.state === 'running';
@@ -423,8 +420,6 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
     // 把“刚开始”误报成“已接近完成”。
     status = await beginQualityRun(storage, sites.length, QUALITY_CHUNK_SIZE, mode, QUALITY_PROBE_VERSION);
   }
-  await updateQualityStatus(storage, { state: 'running', mode, cursor, batchSize: QUALITY_CHUNK_SIZE,
-    probeVersion: QUALITY_PROBE_VERSION });
   let globalSpider: string | undefined;
   const mergedConfigRaw = await storage.get(KV_MERGED_CONFIG);
   if (mergedConfigRaw) {
@@ -501,7 +496,8 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
-    if (kvWriteQuotaCoolingDown(env.TVBOX_KV)) return;
+    registerDefaultKVWriteQuotaControl(env.TVBOX_KV);
+    if (await isKVWriteQuotaCoolingDown(env.TVBOX_KV)) return;
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
@@ -567,19 +563,23 @@ export default {
       // preparation, and keep advancing even while live inputs remain pending.
       ctx.waitUntil(runQualityChunkWithStatus(storage, undefined, config.qualityTimezone).catch(async (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
-        await updateQualityStatus(storage, { state: 'error', error: message, finishedAt: new Date().toISOString() });
+        if (qualityStatus.state !== 'error' || qualityStatus.error !== message) {
+          await updateQualityStatus(storage, { state: 'error', error: message, finishedAt: new Date().toISOString() })
+            .catch(() => undefined);
+        }
       }));
       return;
     }
 
-    // Frequent ticks only advance active work. Idle maintenance keeps its old
-    // hourly frequency so live probes do not multiply KV writes.
+    // 活跃的直播正文准备每个 tick 都推进：单批 8 个源、约 393 个源若被
+    // 24 小时维护门禁卡住，需要 49 天才能完成，期间大量源永远没有正文，
+    // 应用端自然看不到可下发的优质直播源。低频门禁只约束空闲时的测速。
     const scheduledAt = new Date(event.scheduledTime || now.getTime());
+    const scheduledMinute = Math.floor(scheduledAt.getTime() / 60_000);
     const configuredHours = Number(env.LIVE_MAINTENANCE_INTERVAL_HOURS || 24);
     const maintenanceHours = Number.isInteger(configuredHours) && configuredHours >= 1
       && configuredHours <= 8760 ? configuredHours : 24;
-    const scheduledMinute = Math.floor(scheduledAt.getTime() / 60_000);
-    if (scheduledMinute % (maintenanceHours * 60) >= 2) return;
+    const maintenanceDue = scheduledMinute % (maintenanceHours * 60) < 2;
 
     // 没有待执行质量分片时，推进直播正文准备与少量直播测速。
     // 未完成正文预构建的直播入口绝不下发，因此必须先补齐直播分片。
@@ -591,6 +591,7 @@ export default {
       && livePrepareInputs.sources.length > 0
       && !(livePrepareState?.complete === true
         && livePrepareStateMatchesInputs(livePrepareState, livePrepareInputs));
+    if (!livePrepareActive && !maintenanceDue) return;
 
     ctx.waitUntil(
       (async () => {
@@ -615,7 +616,9 @@ export default {
             const rebuilt = await runLivePrepareChunk(storage, { rebuildOnly: true });
             console.log("[scheduled] Live output rebuilt: " + rebuilt.runtimeGroups.length + " groups");
           }
-          // prepare 与本轮小批探测叠加，不再直接 return，避免长期只有下载没有迭代验证。
+          // 正文准备期间只推进游标，不叠加有界测速：每轮测速都会发布新的
+          // 速度快照（带新时间戳），会把等待正文的这段时间变成额外写入。
+          if (!maintenanceDue) return;
           await probeLiveUrlsBounded(storage, {
             maxUrls: 16,
             timeoutMs: 3000,

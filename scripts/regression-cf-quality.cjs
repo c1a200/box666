@@ -126,6 +126,12 @@ function fixture(legacyCursor = 0) {
     const idle = fixture();
     await idle.kv.put('search_quality_status', JSON.stringify({ state: 'done', cursor: 20, total: 20 }));
     await idle.kv.put('search_quality_schedule', JSON.stringify({ enabled: false, timezone: 'Asia/Shanghai' }));
+    await idle.kv.put('live_prepare_inputs', JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      signature: '',
+      sourceCount: 0,
+      sources: [],
+    }));
     const priorWrites = idle.kv.putCalls;
     global.fetch = async () => { throw new Error('idle tick must not fetch'); };
     const minuteTwo = Math.floor(Date.now() / 3600000) * 3600000 + 120000;
@@ -133,6 +139,105 @@ function fixture(legacyCursor = 0) {
     await Promise.all(idle.tasks);
     assert(idle.tasks.length === 0 && idle.kv.putCalls === priorWrites,
       'idle two-minute ticks must not launch live probes or consume KV writes');
+
+    const noCandidates = fixture();
+    const noCandidateSchedule = new Date(Date.now() + 60_000).toISOString();
+    await noCandidates.kv.put('search_quality_candidates', JSON.stringify({ updatedAt: new Date().toISOString(), sites: [] }));
+    await noCandidates.kv.put('search_quality_status', JSON.stringify({ state: 'done', cursor: 0, total: 0 }));
+    await noCandidates.kv.put('search_quality_schedule', JSON.stringify({
+      enabled: true,
+      timezone: 'Asia/Shanghai',
+      times: ['00:00'],
+      nextRunAt: noCandidateSchedule,
+      nextFullRunAt: noCandidateSchedule,
+      repeatDays: 1,
+      fullRepeatDays: 7,
+      lastRunAt: undefined,
+      lastFullRunAt: undefined,
+    }));
+    await noCandidates.kv.put('live_prepare_inputs', JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      signature: '',
+      sourceCount: 0,
+      sources: [],
+    }));
+    const noCandidateWrites = noCandidates.kv.putCalls;
+    global.fetch = async () => { throw new Error('empty quality candidates must not fetch'); };
+    const dueEvent = { scheduledTime: Date.now() + 120_000 };
+    await noCandidates.worker.scheduled(dueEvent, noCandidates.env, noCandidates.ctx);
+    await Promise.all(noCandidates.tasks);
+    assert(noCandidates.kv.putCalls === noCandidateWrites,
+      'a due quality task with no candidate sites must not consume KV writes');
+
+    const activePrepare = fixture();
+    const prepareSources = Array.from({ length: 26 }, (_, index) => ({
+      name: 'Prepare ' + index,
+      url: 'https://live.example/prepare-' + index + '.txt',
+    }));
+    const prepareSignature = prepareSources.map((source) => source.url).sort().join('\n');
+    const prepareUpdatedAt = new Date().toISOString();
+    await activePrepare.kv.put('live_prepare_inputs', JSON.stringify({
+      updatedAt: prepareUpdatedAt,
+      signature: prepareSignature,
+      sourceCount: prepareSources.length,
+      sources: prepareSources,
+    }));
+    await activePrepare.kv.put('live_prepare_state', JSON.stringify({
+      cursor: 0,
+      sourceSignature: prepareSignature,
+      inputUpdatedAt: prepareUpdatedAt,
+      updatedAt: '2020-01-01T00:00:01.000Z',
+      processed: 0,
+      total: prepareSources.length,
+      ready: 0,
+      failed: 0,
+      complete: false,
+    }));
+    await activePrepare.kv.put('search_quality_status', JSON.stringify({ state: 'done', cursor: 20, total: 20 }));
+    await activePrepare.kv.put('search_quality_schedule', JSON.stringify({ enabled: false, timezone: 'Asia/Shanghai' }));
+    for (const key of [
+      'channel_merged_tree',
+      'channel_candidate_urls',
+      'channel_runtime_tree',
+      'channel_quality_snapshot',
+      'channel_speed_map',
+      'live_merged_txt',
+      'live_runtime_txt',
+      'live_output_fingerprint',
+      'live_merge_report',
+    ]) {
+      await activePrepare.kv.put(key, 'old');
+    }
+    const prepareFetchCalls = [];
+    global.fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      prepareFetchCalls.push(url);
+      if (!url.hostname.endsWith('.example') || !url.pathname.startsWith('/prepare-')) {
+        throw new Error('unexpected active prepare request to ' + url.hostname);
+      }
+      const lines = ['央视频道,#genre#'];
+      for (let index = 1; index <= 5; index++) {
+        lines.push('CCTV-' + index + ',http://stream-' + index + '.example/live.m3u8');
+      }
+      return new Response(lines.join('\n'), { status: 200 });
+    };
+    const northStar = Math.floor(Date.now() / 3600000) * 3600000 + 23 * 3600000 + 17 * 60000;
+    await activePrepare.worker.scheduled({ scheduledTime: northStar }, activePrepare.env, activePrepare.ctx);
+    await Promise.all(activePrepare.tasks);
+    const stateAfterFirst = JSON.parse(await activePrepare.kv.get('live_prepare_state'));
+    assert(stateAfterFirst.cursor === 8 && stateAfterFirst.complete === false,
+      'the first non-maintenance tick must advance active live preparation');
+    const firstPrepareFetches = prepareFetchCalls.length;
+    await activePrepare.worker.scheduled({ scheduledTime: northStar + 120_000 }, activePrepare.env, activePrepare.ctx);
+    await Promise.all(activePrepare.tasks);
+    const stateAfterSecond = JSON.parse(await activePrepare.kv.get('live_prepare_state'));
+    assert(stateAfterSecond.cursor === 16 && stateAfterSecond.complete === false,
+      'the second non-maintenance tick must advance active live preparation again');
+    assert(prepareFetchCalls.length === firstPrepareFetches + 8,
+      'each active prepare tick must process the next eight-source batch');
+    assert(await activePrepare.kv.get('live_merge_report') === 'old'
+      && await activePrepare.kv.get('channel_quality_snapshot') === 'old',
+    'active prepare ticks must preserve merge report and quality snapshot bytes');
 
     const shared = fixture();
     const commonSites = Array.from({ length: 400 }, (_, index) => ({

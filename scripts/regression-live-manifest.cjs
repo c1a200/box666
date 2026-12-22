@@ -2748,6 +2748,66 @@ async function testRuntimeCacheIsUnified() {
   assert(!memory.get('live_runtime_txt').includes('旧频道'), 'stale runtime cache must not survive rebuild');
 }
 
+async function testLiveOutputWritesOnlyChangedKeys() {
+  const memory = new Map();
+  const key = 'stable-output-source';
+  memory.set('live_merge_mode', 'separated');
+  memory.set('live_proxy_manifest', JSON.stringify({
+    version: 5,
+    signature: 'stable-output',
+    entries: [entry(82, {
+      key,
+      name: '稳定源',
+      url: 'https://live.example/stable-output.txt',
+      textReady: true,
+      health: 'healthy',
+      everSucceeded: true,
+      successfulAt: '2026-11-03T00:00:00.000Z',
+    })],
+  }));
+  memory.set('live_distribution', JSON.stringify({
+    selectionMode: 'simple',
+    maxSources: -1,
+    maxUrlsPerChannel: 9,
+    blockedKeys: [],
+    pinnedKeys: [],
+    categoryPinnedKeys: [],
+  }));
+  memory.set('live_txt:' + key, '央视,#genre#\nCCTV-1,http://stable-output.example/live$稳定源#12345678');
+  memory.set('channel_speed_map', JSON.stringify({
+    'http://stable-output.example/live': {
+      speedMs: 100,
+      probedAt: '2026-11-03T00:00:00.000Z',
+      kind: 'm3u8',
+      verification: 'media',
+      probeVersion: CURRENT_PROBE_VERSION,
+    },
+  }));
+  const writes = [];
+  const storage = {
+    async get(storageKey) { return memory.has(storageKey) ? memory.get(storageKey) : null; },
+    async put(storageKey, value) {
+      writes.push(storageKey);
+      memory.set(storageKey, String(value));
+    },
+  };
+  const { rebuildLiveOutput } = require(outputOutfile);
+  const first = await rebuildLiveOutput(storage);
+  assert(first.changed === true && writes.length > 0, 'the baseline live output must publish its cache keys');
+  writes.length = 0;
+  const second = await rebuildLiveOutput(storage);
+  assert(second.changed === false && writes.length === 0,
+    'rebuilding identical live output must not write any cache key');
+
+  memory.set('live_merged_txt_version', 'stale-version');
+  const repaired = await rebuildLiveOutput(storage);
+  assert(repaired.changed === true, 'a missing or stale version key must mark output changed');
+  assert(writes.join(',') === 'live_merged_txt_version',
+    'a stale version must rewrite only that version key');
+  assert(memory.get('live_merged_txt_version') === repaired.version,
+    'the stale version must be repaired to the current output version');
+}
+
 async function testBareUrlCandidateMapping() {
   const memory = new Map();
   const key = 'bare-url-source';
@@ -3249,6 +3309,7 @@ async function main() {
   await testManualValidationFailure();
   await testStartupReadinessRepair();
   await testRuntimeCacheIsUnified();
+  await testLiveOutputWritesOnlyChangedKeys();
   await testBareUrlCandidateMapping();
   await testSelectedSourceTextFillsPartialCandidateTree();
   await testEmptyRebuildKeepsPreviousCache();
@@ -3330,6 +3391,67 @@ async function main() {
     deferredWrites.length === 0,
     'an unchanged complete prepare round with deferRebuild must not rewrite candidate/output state',
   );
+
+  // ── 23. 中间分片只推进 prepare state，不写诊断报告或质量快照 ──
+  const partialInputs = Array.from({ length: 10 }, (_, index) => ({
+    name: '分片源' + index,
+    url: 'https://live.example/partial-' + index + '.txt',
+    isAggregated: true,
+  }));
+  const partialSignature = partialInputs.map((source) => source.url).sort().join('\n');
+  const partialMemory = new Map([
+    ['live_prepare_inputs', JSON.stringify({
+      updatedAt: '2026-11-24T05:00:00.000Z',
+      signature: partialSignature,
+      sourceCount: partialInputs.length,
+      sources: partialInputs,
+    })],
+    ['live_prepare_state', JSON.stringify({
+      cursor: partialInputs.length,
+      sourceSignature: partialSignature,
+      inputUpdatedAt: '2026-11-24T05:00:00.000Z',
+      updatedAt: '2026-11-24T05:00:01.000Z',
+      processed: partialInputs.length,
+      total: partialInputs.length,
+      ready: 0,
+      failed: 0,
+      complete: false,
+    })],
+    ['channel_quality_snapshot', JSON.stringify({
+      version: 1,
+      publishedAt: '2026-11-24T05:00:00.000Z',
+      map: {},
+      stats: {
+        trigger: 'cron',
+        evaluationMode: 'full',
+        startedAt: '2026-11-24T05:00:00.000Z',
+        finishedAt: '2026-11-24T05:00:00.000Z',
+        durationMs: 0,
+        probed: 0,
+        success: 0,
+        failed: 0,
+        totalChannels: 0,
+      },
+    })],
+  ]);
+  const partialWrites = [];
+  const partialStorage = {
+    async get(storageKey) { return partialMemory.has(storageKey) ? partialMemory.get(storageKey) : null; },
+    async put(storageKey, value) {
+      partialWrites.push(storageKey);
+      partialMemory.set(storageKey, String(value));
+    },
+  };
+  const partialResult = await runLivePrepareChunk(partialStorage, { deferRebuild: true, batchSize: 8 });
+  assert(partialWrites.join(',') === 'live_prepare_state',
+    'a deferred intermediate prepare chunk must write only live_prepare_state');
+  assert(partialResult.state.complete === true
+    && partialResult.state.cursor === partialInputs.length,
+  'the deferred intermediate chunk must advance the cursor without rebuilding output');
+  assert(!partialWrites.includes('live_merge_report'),
+    'a deferred intermediate chunk must not write live_merge_report');
+  assert(!partialWrites.includes('channel_quality_snapshot'),
+    'a deferred intermediate chunk must not write channel_quality_snapshot');
 
   console.log('regression: live manifest + distribution passed');
 }
