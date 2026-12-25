@@ -2390,6 +2390,78 @@ async function readSites(response) {
       global.fetch = originalFetch;
     }
 
+    {
+      // 下发时把标准 MacCMS 直连源改成无状态代理；代理 key 不写 KV，
+      // 搜索仍由客户端提供 wd，服务端只负责去掉无关标题。
+      const originalFetch3 = global.fetch;
+      const requested = [];
+      const fuzzyList = [
+        { vod_id: 1, vod_name: '庆余年第二季' },
+        { vod_id: 2, vod_name: '庆余年，第一季' },
+        { vod_id: 3, vod_name: '宝庆码头第一季' },
+        { vod_id: 4, vod_name: '武松斗杀西门庆' },
+      ];
+      global.fetch = async (url) => {
+        requested.push(String(url));
+        return new Response(
+          JSON.stringify({ code: 1, page: 1, pagecount: 4, limit: 20, total: fuzzyList.length, list: fuzzyList }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+      try {
+        const { app } = makeApp({
+          mergedConfig: {
+            sites: [
+              { key: 'direct-json', name: '直连 JSON', type: 1, api: 'https://up.example/api.php/provide/vod/?ac=list', searchable: 1 },
+              { key: 'direct-xml', name: '直连 XML', type: 0, api: 'https://up.example/api.php/provide/vod/at/xml/', searchable: 1 },
+              { key: 'direct-plugin', name: '插件', type: 3, api: 'csp_Plugin', searchable: 1 },
+              { key: 'already-proxied', name: '已代理', type: 1, api: '{{BASE_URL}}/api/custom', searchable: 1 },
+            ],
+          },
+          qualityPool: null,
+        });
+        const sites = await readSites(await app.request('https://box.example/config-full.json'));
+        const jsonSite = sites.find((site) => site.key === 'direct-json');
+        const xmlSite = sites.find((site) => site.key === 'direct-xml');
+        const pluginSite = sites.find((site) => site.key === 'direct-plugin');
+        const proxiedSite = sites.find((site) => site.key === 'already-proxied');
+        assert(jsonSite && jsonSite.api.startsWith('https://box.example/api/__maccms_'),
+          'standard JSON MacCMS source must be delivered through the local proxy: ' + JSON.stringify(jsonSite));
+        assert(xmlSite && xmlSite.type === 1 && xmlSite.api.startsWith('https://box.example/api/__maccms_'),
+          'standard XML MacCMS source must be delivered as a JSON proxy: ' + JSON.stringify(xmlSite));
+        assert(pluginSite && pluginSite.api === 'csp_Plugin', 'type 3 plugins must not be proxied');
+        assert(proxiedSite && proxiedSite.api === 'https://box.example/api/custom',
+          'already proxied MacCMS sources must not be wrapped twice');
+
+        const jsonPath = new URL(jsonSite.api).pathname;
+        const searchResponse = await app.request('https://box.example' + jsonPath
+          + '?ac=detail&wd=' + encodeURIComponent('庆余年 第一季'));
+        assert(searchResponse.status === 200, 'stateless MacCMS proxy search should return 200');
+        const searchBody = await searchResponse.json();
+        assert(searchBody.list.length === 1 && searchBody.list[0].vod_name === '庆余年，第一季',
+          'stateless proxy search must drop unrelated titles: ' + JSON.stringify(searchBody.list));
+        assert(requested.length === 1 && requested[0].includes('/api.php/provide/vod/')
+          && requested[0].includes('wd=%E5%BA%86%E4%BD%99%E5%B9%B4+%E7%AC%AC%E4%B8%80%E5%AD%A3'),
+          'stateless proxy must forward the client search keyword: ' + requested[0]);
+
+        requested.length = 0;
+        const catalogResponse = await app.request('https://box.example' + jsonPath + '?ac=list');
+        const catalogBody = await catalogResponse.json();
+        assert(catalogBody.list.length === fuzzyList.length,
+          'catalog requests without wd must not be filtered: ' + JSON.stringify(catalogBody));
+
+        const xmlPath = new URL(xmlSite.api).pathname;
+        requested.length = 0;
+        const xmlSearchResponse = await app.request('https://box.example' + xmlPath
+          + '?ac=detail&wd=' + encodeURIComponent('庆余年 第一季'));
+        assert(xmlSearchResponse.status === 200, 'XML MacCMS proxy search should return 200');
+        assert(requested.length === 1 && requested[0].includes('at/json') && !requested[0].includes('at/xml'),
+          'XML MacCMS proxy must request the JSON outlet: ' + requested[0]);
+      } finally {
+        global.fetch = originalFetch3;
+      }
+    }
+
     const originalFetch2 = global.fetch;
     global.fetch = async () => new Response('暂不支持搜索', { status: 200, headers: { 'Content-Type': 'text/plain' } });
     try {

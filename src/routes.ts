@@ -159,22 +159,62 @@ function jarFailureResponse(c: any, retryAfterSeconds: number): Response {
 // - 支持搜索的源多为逐字 LIKE 模糊匹配，会带出大量与关键词无关的条目。
 // 这里在代理层统一收口：改 JSON 出口、按关键词过滤、搜索不支持时返回空结果。
 const MACCMS_XML_AT = /at\/xml(?=[/?]|$)/i;
+const STATELESS_MACCMS_KEY_PREFIX = '__maccms_';
 
 function normalizeMacCMSUpstream(api: string): string {
   return MACCMS_XML_AT.test(api) ? api.replace(MACCMS_XML_AT, 'at/json') : api;
 }
 
-/** 只保留标题命中关键词的条目；去空格并忽略大小写，避免格式差异漏掉。 */
+function isStandardMacCMSApi(api: string): boolean {
+  if (!api || api.includes('{{') || api.includes('}}')) return false;
+  const parsed = validatePublicHttpUrl(api);
+  return Boolean(parsed && /\/provide\/vod(?:\/|$)/i.test(parsed.pathname));
+}
+
+function encodeStatelessMacCMSKey(api: string): string {
+  const bytes = new TextEncoder().encode(api);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  const base64 = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${STATELESS_MACCMS_KEY_PREFIX}${base64}`;
+}
+
+function decodeStatelessMacCMSKey(key: string): string | null {
+  if (!key.startsWith(STATELESS_MACCMS_KEY_PREFIX)) return null;
+  try {
+    const encoded = key.slice(STATELESS_MACCMS_KEY_PREFIX.length).replace(/-/g, '+').replace(/_/g, '/');
+    const padded = encoded + '='.repeat((4 - encoded.length % 4) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const api = new TextDecoder().decode(bytes);
+    return isStandardMacCMSApi(api) ? api : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeMacCMSSearchText(value: unknown): string {
+  return typeof value === 'string'
+    ? value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+    : '';
+}
+
+/** 只保留标题命中关键词的条目；归一化空格、标点、大小写，避免格式差异漏掉。 */
 function filterMacCMSSearchResults(
   data: Record<string, unknown>,
   keyword: string,
 ): Record<string, unknown> {
-  const needle = keyword.replace(/\s+/g, '').toLowerCase();
+  const needle = normalizeMacCMSSearchText(keyword);
   const list = Array.isArray(data.list) ? data.list as Array<Record<string, unknown>> : null;
-  if (!list || !needle) return data;
+  if (!list) {
+    return { ...data, list: [], total: 0, pagecount: 0 };
+  }
+  if (!needle) return data;
   const filtered = list.filter((item) => {
-    const name = typeof item?.vod_name === 'string' ? item.vod_name : '';
-    return name.replace(/\s+/g, '').toLowerCase().includes(needle);
+    const searchable = [item?.vod_name, item?.vod_sub, item?.vod_en]
+      .map(normalizeMacCMSSearchText)
+      .join(' ');
+    return searchable.includes(needle);
   });
   const limit = Number(data.limit) > 0 ? Number(data.limit) : 20;
   const total = filtered.length;
@@ -194,7 +234,20 @@ function finalizeDeliveredConfig(parsed: TVBoxConfig): TVBoxConfig {
         && typeof site.api === 'string'
         && /^https?:\/\/[^?#]+\?$/i.test(site.api)
       ) {
-        return { ...site, api: site.api.slice(0, -1) };
+        site = { ...site, api: site.api.slice(0, -1) };
+      }
+      if (
+        (site.type === 0 || site.type === 1)
+        && site.searchable !== 0
+        && !site.jar?.trim()
+        && typeof site.api === 'string'
+        && isStandardMacCMSApi(site.api)
+      ) {
+        return {
+          ...site,
+          type: 1,
+          api: `${BASE_URL_PLACEHOLDER}/api/${encodeStatelessMacCMSKey(site.api)}`,
+        };
       }
       return site;
     });
@@ -2724,15 +2777,16 @@ export function createApp(deps: AppDeps): Hono {
       const raw = await storage.get(KV_MACCMS_SOURCES);
       const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
       const source = sources.find((s) => s.key === key);
+      const sourceApi = source?.api || decodeStatelessMacCMSKey(key);
 
-      if (!source) {
+      if (!sourceApi) {
         return c.json({ error: 'Unknown MacCMS source' }, 404);
       }
 
       // 搜索请求：客户端以 wd 传关键词，需要按关键词过滤，避免逐字模糊匹配的噪声。
       const keyword = (c.req.query('wd') || '').trim();
       const isSearch = keyword.length > 0;
-      const targetUrl = new URL(normalizeMacCMSUpstream(source.api));
+      const targetUrl = new URL(normalizeMacCMSUpstream(sourceApi));
       const reqUrl = new URL(c.req.url);
       reqUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
 
