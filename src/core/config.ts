@@ -107,6 +107,8 @@ export const KV_SEARCH_QUALITY_CANDIDATES = 'search_quality_candidates'; // 内�
 export const KV_SEARCH_QUALITY_SNAPSHOT = 'search_quality_snapshot'; // 最近一次质量分级快照
 export const KV_SEARCH_QUALITY_SCHEDULE = 'search_quality_schedule'; // 全量质量分级计划
 export const KV_SEARCH_QUALITY_STATUS = 'search_quality_status'; // 质量分级任务状态
+// 手动诊断时落盘的阶段埋点，用于定位分片被平台掐断的位置。
+export const KV_QUALITY_DEBUG_TRACE = 'quality_debug_trace';
 export const KV_SEARCH_QUOTA_REPORT = 'search_quota_report';
 export const KV_PARSE_HEALTH_REPORT = 'parse_health_report';
 

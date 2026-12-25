@@ -28,6 +28,7 @@ import {
   resolveQualityRunMode,
   updateQualityStatus,
 } from './core/quality';
+import type { ChunkTrace } from './core/quality';
 import type { AppConfig, SearchQualityRunMode } from './core/types';
 import type { AggregationStatusResult, AggregationTriggerResult } from './routes';
 
@@ -425,7 +426,7 @@ async function runAggregationTracked(
  * 于是一个分片都没推进，却每个 tick 都写一次错误状态，单日就能把免费
  * KV 的写入额度烧光。锁带过期时间，避免异常未清理时永久阻塞。
  */
-function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai', trace?: string[]): Promise<void> {
+function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai', trace?: ChunkTrace): Promise<void> {
   if (qualityChunkInFlight && Date.now() - qualityChunkStartedAt < QUALITY_CHUNK_LOCK_MS) {
     console.log('[quality] Chunk already in flight; skipping this tick');
     trace?.push('skip:in-flight');
@@ -444,7 +445,7 @@ function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQuali
   return work;
 }
 
-async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai', trace?: string[]): Promise<void> {
+async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai', trace?: ChunkTrace): Promise<void> {
   const mark = (label: string) => { trace?.push(label + '@' + (Date.now() - qualityChunkStartedAt) + 'ms'); };
   let status = await loadQualityStatus(storage);
   mark('status-loaded:' + (status.state || 'none') + ':' + (status.cursor || 0));

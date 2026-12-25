@@ -1084,6 +1084,11 @@ export async function finishQualityRun(
   return status;
 }
 
+/** 分片阶段埋点接收器；同步落盘实现可在平台掐断后保留最后到达的阶段。 */
+export interface ChunkTrace {
+  push(label: string): void;
+}
+
 export async function runQualityGradingChunk(
   storage: Storage,
   sites: TVBoxSite[],
@@ -1100,7 +1105,7 @@ export async function runQualityGradingChunk(
     /** 单个分片的总时间预算；到点即停止新的探测并落盘已有结果。 */
     budgetMs?: number;
     /** 诊断用：记录分片各阶段的相对耗时。 */
-    trace?: string[];
+    trace?: ChunkTrace;
   } = {},
 ): Promise<{ done: boolean; cursor: number; processed: number; targetTotal: number; mode: SearchQualityRunMode; snapshot?: SearchQualitySnapshot }> {
   const chunkStartedAt = Date.now();

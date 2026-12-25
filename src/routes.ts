@@ -38,6 +38,8 @@ import {
   getQualityPoolHealth,
   isServerVerifiedGrade,
 } from './core/quality';
+import type { ChunkTrace } from './core/quality';
+import { KV_QUALITY_DEBUG_TRACE } from './core/config';
 import { loadClientDistribution, saveClientDistribution, findClientAuthCode, normalizeClientDistributionConfig, createClientAuthCode } from './core/client-auth-store';
 import { mergeSourcePins, reconcileSourcePins, type SourcePinScopes } from './core/source-pins';
 import { applyChannelSpeedToGroups, formatLiveGroupsAsTxt, filterLivesBySourceDetailed, parseLiveGroupsFromTxt } from './core/live-merger';
@@ -85,7 +87,7 @@ export interface AppDeps {
   }) => Promise<unknown>; // 仅 Cloudflare 入口启用直播正文分片准备
   triggerLiveRebuild?: (reason?: string) => Promise<unknown>; // 仅 Cloudflare 入口启用后台重建
   // trace 由 /admin/quality/run-now 注入，用于定位分片卡在哪个阶段。
-  triggerQuality?: (mode: SearchQualityRunMode, trace?: string[]) => Promise<void>;   // Node/Docker 入口启用质量分级
+  triggerQuality?: (mode: SearchQualityRunMode, trace?: ChunkTrace) => Promise<void>;   // Node/Docker 入口启用质量分级
   onCronIntervalChange?: (intervalMinutes: number, time?: string) => void;
   enableChannelProbe?: boolean; // 仅 Node/Docker 入口启用
   triggerChannelProbe?: (
@@ -2518,14 +2520,28 @@ export function createApp(deps: AppDeps): Hono {
     }
     const mode: SearchQualityRunMode = c.req.query('mode') === 'candidate' ? 'candidate' : 'full';
     const trace: string[] = [];
+    // 平台掐断时进程直接消失，来不及返回响应；每个阶段都先落盘一份，
+    // 事后再读这段记录就知道最后跑到了哪里。
+    const sink: ChunkTrace = {
+      push(label: string) {
+        trace.push(label);
+        void storage.put(KV_QUALITY_DEBUG_TRACE, JSON.stringify(trace)).catch(() => undefined);
+      },
+    };
     const startedAt = Date.now();
     try {
-      await deps.triggerQuality(mode, trace);
+      await deps.triggerQuality(mode, sink);
       return c.json({ success: true, elapsedMs: Date.now() - startedAt, trace });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       return c.json({ success: false, elapsedMs: Date.now() - startedAt, trace, error: message }, 500);
     }
+  });
+
+  app.get('/admin/quality/debug-trace', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const raw = await storage.get(KV_QUALITY_DEBUG_TRACE);
+    return c.json({ trace: raw ? JSON.parse(raw) : null });
   });
   // 报告精简版（dashboard 无需鉴权）
   app.get('/search-quota/summary', async (c) => {
