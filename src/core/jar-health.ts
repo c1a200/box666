@@ -24,6 +24,9 @@ export interface JarProbeResult {
 
 const JAR_PROBE_TIMEOUT_MS = 8000;
 const JAR_PROBE_MAX_BYTES = 8 * 1024 * 1024;
+// MD5 是纯 JS 实现，几 MB 的包会吃掉可观的 CPU 与内存。超过这个体积只做
+// ZIP 结构校验，不再把整包复制一份去算摘要。
+const JAR_PROBE_MD5_MAX_BYTES = 4 * 1024 * 1024;
 const JAR_PROBE_CONCURRENCY = 3;
 const JAR_RESOLVE_CONCURRENCY = 8;
 const JAR_PROBE_SUCCESS_CACHE_MS = 6 * 60 * 60 * 1000;
@@ -224,6 +227,9 @@ export async function probeJarHealth(
   // Multiple sites (for example csp_* entries backed by the global spider)
   // can reference the same JAR URL. Download each URL once per probe round.
   const fetchedByUrl = new Map<string, Promise<Awaited<ReturnType<typeof fetchJarProbe>>>>();
+  // 同一个 JAR 常被几十个站点共享。校验结果按 URL 记忆化，否则每个站点都
+  // 重新哈希整包，单次调用的 CPU/内存预算会被瞬间耗尽，分片永远落不了盘。
+  const validationByUrl = new Map<string, { md5?: string; zipValid?: boolean }>();
   const workers = Array.from({ length: Math.min(JAR_PROBE_CONCURRENCY, tasks.length) }, async () => {
     while (cursor < tasks.length) {
       // 超过本轮时间预算就不再发起新的下载：单个 JAR 最坏要 16 秒（两次
@@ -242,8 +248,22 @@ export async function probeJarHealth(
       }
       const probe = await pending;
       const parsed = parseSpiderString(task.raw);
-      const md5Ok = parsed.md5 && probe.bytes ? md5Hex(probe.bytes).toLowerCase() === parsed.md5.trim().toLowerCase() : undefined;
-      const zipValid = probe.bytes ? isValidZip(probe.bytes) : undefined;
+      let validation = validationByUrl.get(task.url);
+      if (!validation) {
+        validation = { zipValid: probe.bytes ? isValidZip(probe.bytes) : undefined };
+        validationByUrl.set(task.url, validation);
+      }
+      let md5Ok: boolean | undefined;
+      if (parsed.md5 && probe.bytes) {
+        if (probe.bytes.byteLength > JAR_PROBE_MD5_MAX_BYTES) {
+          // 大包跳过摘要，只保留 ZIP 结构结论，避免把分片 CPU 打满。
+          md5Ok = undefined;
+        } else {
+          if (!validation.md5) validation.md5 = md5Hex(probe.bytes);
+          md5Ok = validation.md5.toLowerCase() === parsed.md5.trim().toLowerCase();
+        }
+      }
+      const zipValid = validation.zipValid;
       const result: JarProbeResult = {
         key: task.key || task.site.key,
         siteKey: task.site.key,
