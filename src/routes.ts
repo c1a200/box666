@@ -1890,11 +1890,7 @@ export function createApp(deps: AppDeps): Hono {
     const diagnostics = await rawStorage.getDiagnostics?.({ includeWriteStats: c.req.query('writeStats') === '1' });
     // 诊断是异步的：这里同步一次账号级落盘计数，避免冷启动的 isolate 先把
     // kvWriteUsedToday 显示成 0，误导配额判断。
-    const usage = await (rawStorage as {
-      getAccountWriteUsage?: () => Promise<{
-        used: number; budget: number; hardLimit: number; remaining: number;
-      }>;
-    }).getAccountWriteUsage?.();
+    const usage = await rawStorage.getAccountWriteUsage?.();
     if (usage && diagnostics) {
       diagnostics.kvWriteUsedToday = usage.used;
       diagnostics.kvWriteDailyBudget = usage.budget;

@@ -11,4 +11,12 @@ export interface Storage {
   getDiagnostics?(options?: { includeWriteStats?: boolean }): Record<string, unknown> | Promise<Record<string, unknown>>;
   // 已落盘的当日写入统计（可能落后于当前实例，用于判断配额余量）。
   getStoredWriteStats?(): Promise<Record<string, unknown> | null>;
+  // 账号级当日写入用量：先同步落盘计数再叠加本实例增量，跨 isolate 合并。
+  getAccountWriteUsage?(): Promise<{
+    day: string;
+    used: number;
+    budget: number;
+    hardLimit: number;
+    remaining: number;
+  } | null>;
 }

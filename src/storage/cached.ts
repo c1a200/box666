@@ -379,6 +379,16 @@ export class MemoryCachedStorage implements Storage {
     return this.delegate.getStoredWriteStats?.() ?? Promise.resolve(null);
   }
 
+  async getAccountWriteUsage(): Promise<{
+    day: string;
+    used: number;
+    budget: number;
+    hardLimit: number;
+    remaining: number;
+  } | null> {
+    return this.delegate.getAccountWriteUsage?.() ?? null;
+  }
+
   // Helper to clear cache (e.g. after sync completion)
   clear(): void {
     this.cache.clear();
