@@ -17,6 +17,7 @@
     "release:major": "bash scripts/release.sh major",
     "check:admin": "node scripts/check-admin-inline-scripts.js",
     "check:jar": "node scripts/regression-jar-proxy.cjs",
+    "check:jar-md5": "node scripts/regression-jar-md5.cjs",
     "check:quality": "node scripts/regression-quality-pool.cjs",
     "check:cf-quality": "node scripts/regression-cf-quality.cjs",
     "check:routes": "node scripts/regression-routes.cjs",
