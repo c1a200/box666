@@ -1092,8 +1092,16 @@ export async function runQualityGradingChunk(
   requestedMode: SearchQualityRunMode = 'candidate',
   timezone = QUALITY_TIMEZONE,
   globalSpider?: string,
-  options: { prioritizeProbeable?: boolean; groupProbeResources?: boolean } = {},
+  options: {
+    prioritizeProbeable?: boolean;
+    groupProbeResources?: boolean;
+    /** 单个分片最多处理多少个需要下载 JAR 的分组。 */
+    maxJarBatches?: number;
+    /** 单个分片的总时间预算；到点即停止新的探测并落盘已有结果。 */
+    budgetMs?: number;
+  } = {},
 ): Promise<{ done: boolean; cursor: number; processed: number; targetTotal: number; mode: SearchQualityRunMode; snapshot?: SearchQualitySnapshot }> {
+  const chunkStartedAt = Date.now();
   const allSearchable = collectSearchableSites(sites);
   const previous = await loadQualityPool(storage);
   const previousEntries = new Map((previous?.entries || []).map((entry) => [entry.key, entry]));
@@ -1132,11 +1140,36 @@ export async function runQualityGradingChunk(
     return { done: true, cursor: targetTotal, processed: 0, targetTotal, mode, snapshot };
   }
 
-  const selectedBatches = batches.slice(start, start + Math.max(1, batchSize));
+  // JAR 分组每个都要下载远程包（最坏 16 秒），一次取满 16 个必然超出单次
+  // 调用的存活时间，分片被掐断后游标永远停在同一个位置。这里限制单片的
+  // JAR 分组数量，让每一片都能在预算内完成并落盘。
+  const maxJarBatches = options.maxJarBatches !== undefined && Number.isFinite(options.maxJarBatches)
+    ? Math.max(1, Math.floor(options.maxJarBatches))
+    : Number.POSITIVE_INFINITY;
+  const selectedBatches: TVBoxSite[][] = [];
+  let jarBatches = 0;
+  for (let index = start; index < batches.length && selectedBatches.length < Math.max(1, batchSize); index++) {
+    const group = batches[index];
+    if (!isSiteProbeable(group[0])) {
+      if (jarBatches >= maxJarBatches) break;
+      jarBatches++;
+    }
+    selectedBatches.push(group);
+  }
   const batch = selectedBatches.flat();
-  const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, 25000);
+  const budgetMs = options.budgetMs !== undefined && Number.isFinite(options.budgetMs) && options.budgetMs > 0
+    ? options.budgetMs
+    : 0;
+  const deadline = budgetMs > 0 ? chunkStartedAt + budgetMs : Number.POSITIVE_INFINITY;
+  // 测速与 JAR 预检共享同一份预算：测速不能把 JAR 预检的时间全部吃掉。
+  const speedBudgetMs = Number.isFinite(deadline)
+    ? Math.max(3000, Math.min(25000, deadline - Date.now() - 6000))
+    : 25000;
+  const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, speedBudgetMs);
   const healthMap = await loadHealthMap(storage);
-  const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider);
+  const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider, {
+    deadline: Number.isFinite(deadline) ? Math.max(Date.now(), deadline - 2000) : undefined,
+  });
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, resolvedGlobalSpider);
   const hasFreshEvidence = hasFreshSiteProbe(probeMap)
     || hasFreshJarProbe(jarProbeMap, previousEntries);

@@ -100,6 +100,13 @@ function buildConfig(env: CfEnv): AppConfig {
 const QUALITY_CHUNK_SIZE = 16;
 const QUALITY_PROBE_VERSION = 3;
 /**
+ * 单片预算。JAR 分组每个都要下载远程包，取满 16 个必然超出单次调用寿命，
+ * 分片被掐断后游标就永远停在原地。单片限制 JAR 分组数量并给出硬预算，
+ * 保证每一片都能在预算内完成并落盘。
+ */
+const QUALITY_CHUNK_BUDGET_MS = 22000;
+const QUALITY_MAX_JAR_BATCHES = 6;
+/**
  * 一轮质量分级最多占用多久。计划时间停留在过去时，每 2 分钟一次的 tick
  * 会反复判定“到期”；若某个分片一直无法完成，整轮就会无限重跑并把
  * 免费 KV 写额度烧光。超过这个时长就按已有进度收尾并推进计划。
@@ -485,7 +492,12 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
     } catch { /* keep undefined */ }
   }
   const result = await runQualityGradingChunk(storage, sites, cursor, QUALITY_CHUNK_SIZE, mode, timezone, globalSpider,
-    { prioritizeProbeable: true, groupProbeResources: true });
+    {
+      prioritizeProbeable: true,
+      groupProbeResources: true,
+      maxJarBatches: QUALITY_MAX_JAR_BATCHES,
+      budgetMs: QUALITY_CHUNK_BUDGET_MS,
+    });
   const targetTotal = result.targetTotal;
   const processed = result.done ? targetTotal : Math.max(status.processed || 0, result.cursor);
   if (result.done) {

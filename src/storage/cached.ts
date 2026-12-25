@@ -375,6 +375,10 @@ export class MemoryCachedStorage implements Storage {
     return this.delegate.getDiagnostics?.(options) ?? { mode: 'direct', remoteConfigured: false };
   }
 
+  getStoredWriteStats(): Promise<Record<string, unknown> | null> {
+    return this.delegate.getStoredWriteStats?.() ?? Promise.resolve(null);
+  }
+
   // Helper to clear cache (e.g. after sync completion)
   clear(): void {
     this.cache.clear();

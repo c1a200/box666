@@ -26,7 +26,13 @@ import {
  * 统计落盘本身也是写入，因此绝不能按时间触发：定时任务每 2 分钟一次，
  * 时间条件会让几乎每一次真实写入都额外多写一份统计，等于把配额消耗翻倍。
  */
-const WRITE_STATS_FLUSH_EVERY = 50;
+const WRITE_STATS_FLUSH_EVERY = 25;
+/**
+ * 只有计数时才落盘的统计很容易永远不更新（每个实例一天可能只写十几次），
+ * 管理端就看不到真实用量。这里再补一条最长一小时的兜底刷新：脏数据每小时
+ * 至多多一次写入，一天最多 24 次。
+ */
+const WRITE_STATS_FLUSH_MAX_AGE_MS = 60 * 60 * 1000;
 const WRITE_STATS_TOP_KEYS = 10;
 const DEFAULT_DAILY_WRITE_BUDGET = 900;
 
@@ -251,8 +257,9 @@ export class KVStorage implements Storage {
     const state = writeStatsFlush.get(this.kv) || { lastFlushAt: 0, writesSinceFlush: 0 };
     state.writesSinceFlush++;
     writeStatsFlush.set(this.kv, state);
-    // 只按写入次数触发，避免每个定时 tick 都额外落盘一份统计。
-    const due = state.writesSinceFlush >= WRITE_STATS_FLUSH_EVERY;
+    // 按写入次数触发，并对长时间未刷新的脏计数兜底；空闲实例一次都不写。
+    const due = state.writesSinceFlush >= WRITE_STATS_FLUSH_EVERY
+      || (state.writesSinceFlush > 0 && Date.now() - state.lastFlushAt >= WRITE_STATS_FLUSH_MAX_AGE_MS);
     if (!due || memoryCooldownActive(this.kv)) return;
     state.writesSinceFlush = 0;
     state.lastFlushAt = Date.now();
@@ -366,5 +373,21 @@ export class KVStorage implements Storage {
       kvWriteToday: top,
       ...(options.includeWriteStats === true ? { kvWriteTodayKeys: top.top } : {}),
     };
+  }
+
+  /**
+   * 已落盘的当日写入统计。每个 isolate 只累计自己这几分钟内的写入，诊断接口
+   * 若只看当前实例，会在重启后显示 0，无法判断配额余量，因此这里读出持久化
+   * 的账号级累计值。
+   */
+  async getStoredWriteStats(): Promise<Record<string, unknown> | null> {
+    try {
+      const raw = await this.kv.get(KV_KV_WRITE_STATS);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
   }
 }

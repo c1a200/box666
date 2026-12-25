@@ -16,8 +16,13 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-// 与 src/cf-entry.ts 的 QUALITY_CHUNK_SIZE 保持一致。
-const QUALITY_CHUNK_SIZE = 16;
+// 与 src/cf-entry.ts 的 QUALITY_MAX_JAR_BATCHES 保持一致：JAR 分组每个都要
+// 下载远程包，单次调用取满 16 个会被平台掐断，因此一片只取固定数量。
+const QUALITY_MAX_JAR_BATCHES = 6;
+// fixture 里有 6 个普通 API 分组和 14 个 JAR 分组，按“可探测优先”排序后
+// 一片实际处理 6 个 API 分组 + 封顶的 JAR 分组。
+const FIXTURE_API_GROUPS = 6;
+const CHUNK_GROUPS = FIXTURE_API_GROUPS + QUALITY_MAX_JAR_BATCHES;
 
 class MemoryKV {
   constructor(seed) { this.data = new Map(Object.entries(seed)); this.putCalls = 0; }
@@ -73,12 +78,12 @@ function fixture(legacyCursor = 0) {
     await Promise.all(scheduled.tasks);
     const status = JSON.parse(await scheduled.kv.get('search_quality_status'));
     const pool = JSON.parse(await scheduled.kv.get('search_quality_pool'));
-    assert(status.cursor === QUALITY_CHUNK_SIZE && status.processed === QUALITY_CHUNK_SIZE,
+    assert(status.cursor === CHUNK_GROUPS && status.processed === CHUNK_GROUPS,
       'CF tick must restart a legacy cursor before advancing the new ordered chunk');
     assert(scheduled.kv.putCalls <= 4, 'the first quality chunk must keep KV writes bounded');
     assert(pool.entries.filter((entry) => entry.grade === 'excellent').length === 6,
       'CF must probe ordinary APIs before client plugins and recover successful grades');
-    assert(calls.filter((url) => url.hostname === 'jar.example').length === QUALITY_CHUNK_SIZE - 6,
+    assert(calls.filter((url) => url.hostname === 'jar.example').length === QUALITY_MAX_JAR_BATCHES,
       'a quality chunk must not download JARs belonging to the rest of the pool');
     assert(calls.every((url) => url.hostname !== 'live.example'),
       'pending live preparation must not consume the quality invocation budget');
@@ -99,8 +104,8 @@ function fixture(legacyCursor = 0) {
     assert(bodies.every((body) => body.success && body.resumed && !body.alreadyRunning),
       'manual CF requests must resume a pending run rather than refuse to advance it');
     await Promise.all(manual.tasks);
-    assert(JSON.parse(await manual.kv.get('search_quality_status')).cursor === QUALITY_CHUNK_SIZE
-      && calls.length === QUALITY_CHUNK_SIZE,
+    assert(JSON.parse(await manual.kv.get('search_quality_status')).cursor === CHUNK_GROUPS
+      && calls.length === CHUNK_GROUPS,
       'concurrent manual requests must share one active quality chunk');
 
     const limited = fixture();

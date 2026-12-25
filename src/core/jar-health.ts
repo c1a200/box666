@@ -178,6 +178,7 @@ export async function probeJarHealth(
   sites: TVBoxSite[],
   previousEntries: Map<string, SearchQualityEntry> = new Map(),
   globalSpider?: string,
+  options: { deadline?: number } = {},
 ): Promise<Map<string, JarProbeResult>> {
   const resultMap = new Map<string, JarProbeResult>();
   let readyKeys = new Set<string>();
@@ -219,15 +220,24 @@ export async function probeJarHealth(
   }
 
   let cursor = 0;
+  const deadline = options.deadline ?? Number.POSITIVE_INFINITY;
   // Multiple sites (for example csp_* entries backed by the global spider)
   // can reference the same JAR URL. Download each URL once per probe round.
   const fetchedByUrl = new Map<string, Promise<Awaited<ReturnType<typeof fetchJarProbe>>>>();
   const workers = Array.from({ length: Math.min(JAR_PROBE_CONCURRENCY, tasks.length) }, async () => {
     while (cursor < tasks.length) {
+      // 超过本轮时间预算就不再发起新的下载：单个 JAR 最坏要 16 秒（两次
+      // 8 秒超时），16 个分组足以让整个分片被平台掐断，游标永远落不了盘。
+      // 宁可这一轮不判 JAR，也不能让分片整体失败。
+      if (Date.now() >= deadline) return;
       const task = tasks[cursor++];
       let pending = fetchedByUrl.get(task.url);
       if (!pending) {
-        pending = fetchJarProbe(task.url);
+        const remaining = deadline - Date.now();
+        const timeoutMs = Number.isFinite(remaining)
+          ? Math.max(1000, Math.min(JAR_PROBE_TIMEOUT_MS, remaining))
+          : JAR_PROBE_TIMEOUT_MS;
+        pending = fetchJarProbe(task.url, timeoutMs);
         fetchedByUrl.set(task.url, pending);
       }
       const probe = await pending;

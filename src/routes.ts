@@ -1885,7 +1885,9 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'Unauthorized' }, 401);
     }
     const diagnostics = await rawStorage.getDiagnostics?.({ includeWriteStats: c.req.query('writeStats') === '1' });
-    return c.json(diagnostics || { mode: 'direct', remoteConfigured: false });
+    // 当前实例的计数在重启后会归零，附带持久化的账号级累计值才能看清真实用量。
+    const storedWriteStats = rawStorage.getStoredWriteStats ? await rawStorage.getStoredWriteStats() : null;
+    return c.json({ ...(diagnostics || { mode: 'direct', remoteConfigured: false }), storedWriteStats });
   });
 
   // ─── Admin API（需鉴权）────────────────────────────────

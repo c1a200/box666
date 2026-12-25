@@ -9,4 +9,6 @@ export interface Storage {
   // 绕过“值未变化则跳过写”的优化，仅用于必须确保状态切换落盘的键。
   putForced?(key: string, value: string): Promise<void>;
   getDiagnostics?(options?: { includeWriteStats?: boolean }): Record<string, unknown> | Promise<Record<string, unknown>>;
+  // 已落盘的当日写入统计（可能落后于当前实例，用于判断配额余量）。
+  getStoredWriteStats?(): Promise<Record<string, unknown> | null>;
 }
