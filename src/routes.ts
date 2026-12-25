@@ -152,6 +152,40 @@ function jarFailureResponse(c: any, retryAfterSeconds: number): Response {
   );
 }
 
+// ─── MacCMS 代理搜索处理 ────────────────────────────────
+// 站点按 type=1(JSON) 下发并统一走 /api/<key> 代理，但上游形态并不统一：
+// - 部分源只提供 XML 出口（如量子），JSON 解析会失败，需要改请求 JSON 出口；
+// - 部分源根本不支持 wd 搜索，直接回“暂不支持搜索”纯文本；
+// - 支持搜索的源多为逐字 LIKE 模糊匹配，会带出大量与关键词无关的条目。
+// 这里在代理层统一收口：改 JSON 出口、按关键词过滤、搜索不支持时返回空结果。
+const MACCMS_XML_AT = /at\/xml(?=[/?]|$)/i;
+
+function normalizeMacCMSUpstream(api: string): string {
+  return MACCMS_XML_AT.test(api) ? api.replace(MACCMS_XML_AT, 'at/json') : api;
+}
+
+/** 只保留标题命中关键词的条目；去空格并忽略大小写，避免格式差异漏掉。 */
+function filterMacCMSSearchResults(
+  data: Record<string, unknown>,
+  keyword: string,
+): Record<string, unknown> {
+  const needle = keyword.replace(/\s+/g, '').toLowerCase();
+  const list = Array.isArray(data.list) ? data.list as Array<Record<string, unknown>> : null;
+  if (!list || !needle) return data;
+  const filtered = list.filter((item) => {
+    const name = typeof item?.vod_name === 'string' ? item.vod_name : '';
+    return name.replace(/\s+/g, '').toLowerCase().includes(needle);
+  });
+  const limit = Number(data.limit) > 0 ? Number(data.limit) : 20;
+  const total = filtered.length;
+  return {
+    ...data,
+    list: filtered,
+    total,
+    pagecount: total > 0 ? Math.ceil(total / limit) : 0,
+  };
+}
+
 function finalizeDeliveredConfig(parsed: TVBoxConfig): TVBoxConfig {
   if (Array.isArray(parsed.sites)) {
     parsed.sites = parsed.sites.map((site) => {
@@ -2695,7 +2729,10 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ error: 'Unknown MacCMS source' }, 404);
       }
 
-      const targetUrl = new URL(source.api);
+      // 搜索请求：客户端以 wd 传关键词，需要按关键词过滤，避免逐字模糊匹配的噪声。
+      const keyword = (c.req.query('wd') || '').trim();
+      const isSearch = keyword.length > 0;
+      const targetUrl = new URL(normalizeMacCMSUpstream(source.api));
       const reqUrl = new URL(c.req.url);
       reqUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
 
@@ -2738,7 +2775,30 @@ export function createApp(deps: AppDeps): Hono {
             console.log(`[maccms-proxy] ${key} via ${label} fail: ${lastError}`);
             continue;
           }
-          const data = await resp.json();
+          const text = await resp.text();
+          let data: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(text) as unknown;
+            data = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+          } catch {
+            data = null;
+          }
+          if (!data) {
+            // 上游回非 JSON（多为“暂不支持搜索”这类纯文本）：搜索请求直接返回空
+            // 结果，避免客户端把它当成目录列表、搜出与关键词无关的内容。
+            if (isSearch) {
+              console.log(`[maccms-proxy] ${key} search unsupported via ${label}; returning empty`);
+              return c.json(
+                { code: 1, msg: '', page: 1, pagecount: 0, limit: 20, total: 0, list: [] },
+                200,
+                { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' },
+              );
+            }
+            lastError = `upstream non-json via ${label}`;
+            console.log(`[maccms-proxy] ${key} via ${label} fail: ${lastError}`);
+            continue;
+          }
+          if (isSearch) data = filterMacCMSSearchResults(data, keyword);
           console.log(`[maccms-proxy] ${key} via ${label} ok`);
           return c.json(data, 200, {
             'Access-Control-Allow-Origin': '*',
