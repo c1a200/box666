@@ -425,15 +425,16 @@ async function runAggregationTracked(
  * 于是一个分片都没推进，却每个 tick 都写一次错误状态，单日就能把免费
  * KV 的写入额度烧光。锁带过期时间，避免异常未清理时永久阻塞。
  */
-function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
+function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai', trace?: string[]): Promise<void> {
   if (qualityChunkInFlight && Date.now() - qualityChunkStartedAt < QUALITY_CHUNK_LOCK_MS) {
     console.log('[quality] Chunk already in flight; skipping this tick');
+    trace?.push('skip:in-flight');
     return Promise.resolve();
   }
   const token = Symbol('quality-chunk');
   qualityChunkToken = token;
   qualityChunkStartedAt = Date.now();
-  const work = advanceQualityChunk(storage, requestedMode, timezone);
+  const work = advanceQualityChunk(storage, requestedMode, timezone, trace);
   const release = () => {
     if (qualityChunkToken !== token) return;
     qualityChunkToken = null;
@@ -443,11 +444,14 @@ function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQuali
   return work;
 }
 
-async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
+async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai', trace?: string[]): Promise<void> {
+  const mark = (label: string) => { trace?.push(label + '@' + (Date.now() - qualityChunkStartedAt) + 'ms'); };
   let status = await loadQualityStatus(storage);
+  mark('status-loaded:' + (status.state || 'none') + ':' + (status.cursor || 0));
   const dueMode = await resolveQualityRunMode(storage, new Date(), timezone);
   const storedSites = await loadQualityCandidates(storage);
   const sites = collectSearchableSites(storedSites);
+  mark('candidates:' + sites.length + ':due=' + (dueMode || 'null'));
   if (sites.length === 0) {
     console.log('[quality] No candidate sites; run aggregation first');
     // 不推进计划：候选站点要等一次聚合才会写入，提前推进会让本轮计划
@@ -497,7 +501,9 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
       groupProbeResources: true,
       maxJarBatches: QUALITY_MAX_JAR_BATCHES,
       budgetMs: QUALITY_CHUNK_BUDGET_MS,
+      trace,
     });
+  mark('chunk:' + result.cursor + '/' + result.targetTotal);
   const targetTotal = result.targetTotal;
   const processed = result.done ? targetTotal : Math.max(status.processed || 0, result.cursor);
   if (result.done) {
@@ -548,7 +554,7 @@ export default {
           rebuildOnly: options?.rebuildOnly === true,
         }),
         triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
-        triggerQuality: (mode) => runQualityChunkWithStatus(storage, mode, config.qualityTimezone),
+        triggerQuality: (mode, trace) => runQualityChunkWithStatus(storage, mode, config.qualityTimezone, trace),
         isSyncing: () => liveAggregationStatus.get(aggregationStatusKey(storage))?.running === true,
         aggregationStatus: () => readAggregationStatus(storage),
       });

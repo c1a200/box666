@@ -84,7 +84,8 @@ export interface AppDeps {
     rebuildOnly?: boolean;
   }) => Promise<unknown>; // 仅 Cloudflare 入口启用直播正文分片准备
   triggerLiveRebuild?: (reason?: string) => Promise<unknown>; // 仅 Cloudflare 入口启用后台重建
-  triggerQuality?: (mode: SearchQualityRunMode) => Promise<void>;   // Node/Docker 入口启用质量分级
+  // trace 由 /admin/quality/run-now 注入，用于定位分片卡在哪个阶段。
+  triggerQuality?: (mode: SearchQualityRunMode, trace?: string[]) => Promise<void>;   // Node/Docker 入口启用质量分级
   onCronIntervalChange?: (intervalMinutes: number, time?: string) => void;
   enableChannelProbe?: boolean; // 仅 Node/Docker 入口启用
   triggerChannelProbe?: (
@@ -2506,6 +2507,25 @@ export function createApp(deps: AppDeps): Hono {
       staleRecovered: resuming,
       status: runningStatus,
     });
+  });
+
+  // 同步执行一个分片并回传阶段耗时。后台任务被平台掐断时看不到任何线索，
+  // 这个入口把异常或耗时直接放进响应里，便于定位卡点。
+  app.post('/admin/quality/run-now', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    if (!deps.triggerQuality) {
+      return c.json({ error: 'Quality grading is not available in this runtime' }, 501);
+    }
+    const mode: SearchQualityRunMode = c.req.query('mode') === 'candidate' ? 'candidate' : 'full';
+    const trace: string[] = [];
+    const startedAt = Date.now();
+    try {
+      await deps.triggerQuality(mode, trace);
+      return c.json({ success: true, elapsedMs: Date.now() - startedAt, trace });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ success: false, elapsedMs: Date.now() - startedAt, trace, error: message }, 500);
+    }
   });
   // 报告精简版（dashboard 无需鉴权）
   app.get('/search-quota/summary', async (c) => {

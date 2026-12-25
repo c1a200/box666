@@ -1099,9 +1099,12 @@ export async function runQualityGradingChunk(
     maxJarBatches?: number;
     /** 单个分片的总时间预算；到点即停止新的探测并落盘已有结果。 */
     budgetMs?: number;
+    /** 诊断用：记录分片各阶段的相对耗时。 */
+    trace?: string[];
   } = {},
 ): Promise<{ done: boolean; cursor: number; processed: number; targetTotal: number; mode: SearchQualityRunMode; snapshot?: SearchQualitySnapshot }> {
   const chunkStartedAt = Date.now();
+  const mark = (label: string) => { options.trace?.push(label + '@' + (Date.now() - chunkStartedAt) + 'ms'); };
   const allSearchable = collectSearchableSites(sites);
   const previous = await loadQualityPool(storage);
   const previousEntries = new Map((previous?.entries || []).map((entry) => [entry.key, entry]));
@@ -1157,6 +1160,7 @@ export async function runQualityGradingChunk(
     selectedBatches.push(group);
   }
   const batch = selectedBatches.flat();
+  mark('selected:' + selectedBatches.length + ':jar=' + jarBatches + ':sites=' + batch.length);
   const budgetMs = options.budgetMs !== undefined && Number.isFinite(options.budgetMs) && options.budgetMs > 0
     ? options.budgetMs
     : 0;
@@ -1166,11 +1170,14 @@ export async function runQualityGradingChunk(
     ? Math.max(3000, Math.min(25000, deadline - Date.now() - 6000))
     : 25000;
   const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, speedBudgetMs);
+  mark('speed-done');
   const healthMap = await loadHealthMap(storage);
   const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider, {
     deadline: Number.isFinite(deadline) ? Math.max(Date.now(), deadline - 2000) : undefined,
   });
+  mark('jar-probe-done:' + jarProbeMap.size);
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, resolvedGlobalSpider);
+  mark('entries-built');
   const hasFreshEvidence = hasFreshSiteProbe(probeMap)
     || hasFreshJarProbe(jarProbeMap, previousEntries);
   const snapshot = buildSnapshot(
@@ -1180,6 +1187,7 @@ export async function runQualityGradingChunk(
     hasFreshEvidence ? new Date().toISOString() : (previous?.updatedAt || ''),
   );
   await persistQualitySnapshot(storage, snapshot);
+  mark('snapshot-persisted');
   const done = start + selectedBatches.length >= targetTotal;
   // 候选快照在同一次分片运行中保持不变，仅在起点或终点落盘，避免重复占用 KV。
   if (start === 0 || done) await persistQualityCandidates(storage, allSearchable);
