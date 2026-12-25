@@ -501,11 +501,11 @@ export class HybridStorage implements Storage {
     void this.flushRemoteWrites();
   }
 
-  async getDiagnostics(): Promise<Record<string, unknown>> {
+  async getDiagnostics(options: { includeWriteStats?: boolean } = {}): Promise<Record<string, unknown>> {
     await this.ensureOutboxLoaded();
     let remoteDiagnostics: Record<string, unknown> = {};
     try {
-      remoteDiagnostics = (await this.remote.getDiagnostics?.()) || {};
+      remoteDiagnostics = (await this.remote.getDiagnostics?.(options)) || {};
     } catch (err) {
       this.lastRemoteError = errorMessage(err);
       this.lastRemoteErrorAt = new Date().toISOString();

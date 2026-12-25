@@ -129,6 +129,7 @@ export const KV_LIVE_MERGED_TXT_VERSION = 'live_merged_txt_version'; // 预生�
 export const KV_LIVE_RUNTIME_TXT_VERSION = 'live_runtime_txt_version'; // 实时解析直播 TXT 对应版本
 // CF 分离模式：每个 /live/<key> 的预构建过滤后 TXT（仅 CF 写入/读取）
 export const KV_LIVE_TEXT_PREFIX = 'live_txt:'; // live_txt:<key> -> 过滤后的直播 TXT
+export const KV_KV_WRITE_STATS = 'kv_write_stats'; // 每日 KV 写入计数（按 key 统计），用于核对免费配额热点
 
 // 聚合日志
 export const KV_AGG_LOGS = 'agg_logs';

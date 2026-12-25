@@ -2,6 +2,9 @@ const fs = require('fs');
 const path = require('path');
 const { buildSync } = require('esbuild');
 
+// 写入计数是线上诊断功能；关闭后回归里的 KV 写入预算才只统计真实数据写入。
+process.env.KV_WRITE_STATS = 'off';
+
 const root = path.resolve(__dirname, '..');
 const outDir = path.join(root, '.tmp-regression-build');
 fs.mkdirSync(outDir, { recursive: true });
@@ -12,6 +15,9 @@ buildSync({ entryPoints: [path.join(root, 'src/cf-entry.ts')], bundle: true,
 function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
+
+// 与 src/cf-entry.ts 的 QUALITY_CHUNK_SIZE 保持一致。
+const QUALITY_CHUNK_SIZE = 16;
 
 class MemoryKV {
   constructor(seed) { this.data = new Map(Object.entries(seed)); this.putCalls = 0; }
@@ -67,12 +73,12 @@ function fixture(legacyCursor = 0) {
     await Promise.all(scheduled.tasks);
     const status = JSON.parse(await scheduled.kv.get('search_quality_status'));
     const pool = JSON.parse(await scheduled.kv.get('search_quality_pool'));
-    assert(status.cursor === 8 && status.processed === 8,
+    assert(status.cursor === QUALITY_CHUNK_SIZE && status.processed === QUALITY_CHUNK_SIZE,
       'CF tick must restart a legacy cursor before advancing the new ordered chunk');
     assert(scheduled.kv.putCalls <= 4, 'the first quality chunk must keep KV writes bounded');
     assert(pool.entries.filter((entry) => entry.grade === 'excellent').length === 6,
       'CF must probe ordinary APIs before client plugins and recover successful grades');
-    assert(calls.filter((url) => url.hostname === 'jar.example').length === 2,
+    assert(calls.filter((url) => url.hostname === 'jar.example').length === QUALITY_CHUNK_SIZE - 6,
       'a quality chunk must not download JARs belonging to the rest of the pool');
     assert(calls.every((url) => url.hostname !== 'live.example'),
       'pending live preparation must not consume the quality invocation budget');
@@ -93,7 +99,8 @@ function fixture(legacyCursor = 0) {
     assert(bodies.every((body) => body.success && body.resumed && !body.alreadyRunning),
       'manual CF requests must resume a pending run rather than refuse to advance it');
     await Promise.all(manual.tasks);
-    assert(JSON.parse(await manual.kv.get('search_quality_status')).cursor === 8 && calls.length === 8,
+    assert(JSON.parse(await manual.kv.get('search_quality_status')).cursor === QUALITY_CHUNK_SIZE
+      && calls.length === QUALITY_CHUNK_SIZE,
       'concurrent manual requests must share one active quality chunk');
 
     const limited = fixture();

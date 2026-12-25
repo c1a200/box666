@@ -1884,7 +1884,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!verifyAdmin(c.req.raw, config)) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
-    const diagnostics = await rawStorage.getDiagnostics?.();
+    const diagnostics = await rawStorage.getDiagnostics?.({ includeWriteStats: c.req.query('writeStats') === '1' });
     return c.json(diagnostics || { mode: 'direct', remoteConfigured: false });
   });
 

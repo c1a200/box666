@@ -347,6 +347,37 @@ export async function shouldRunQualityNow(storage: Storage, now = new Date(), ti
   return next <= now.getTime();
 }
 
+/**
+ * 分片失败后的退避：把已经到期的计划时间推到未来。
+ *
+ * 计划时间停留在过去时，每 2 分钟一次的定时 tick 都会判定“到期”并重新
+ * 开始一轮，失败一次就多两次写入，单日足以耗尽免费 KV 配额。
+ */
+export async function deferQualitySchedule(
+  storage: Storage,
+  delayMs: number,
+): Promise<void> {
+  const raw = await storage.get(KV_SEARCH_QUALITY_SCHEDULE);
+  if (!raw) return;
+  try {
+    const schedule = JSON.parse(raw) as SearchQualitySchedule;
+    const nowMs = Date.now();
+    const until = new Date(nowMs + delayMs).toISOString();
+    const nextRunAt = schedule.nextRunAt && Date.parse(schedule.nextRunAt) > nowMs
+      ? schedule.nextRunAt
+      : until;
+    const nextFullRunAt = schedule.nextFullRunAt && Date.parse(schedule.nextFullRunAt) > nowMs
+      ? schedule.nextFullRunAt
+      : until;
+    if (nextRunAt === schedule.nextRunAt && nextFullRunAt === schedule.nextFullRunAt) return;
+    schedule.nextRunAt = nextRunAt;
+    schedule.nextFullRunAt = nextFullRunAt;
+    await storage.put(KV_SEARCH_QUALITY_SCHEDULE, JSON.stringify(schedule));
+  } catch {
+    // 计划损坏时留给下一次正常读取重建，退避只是保护写入额度。
+  }
+}
+
 export async function shouldRunFullQualityNow(storage: Storage, now = new Date(), timezone = QUALITY_TIMEZONE): Promise<boolean> {
   const schedule = await loadQualitySchedule(storage, timezone);
   if (!schedule.enabled || !schedule.nextFullRunAt) return false;

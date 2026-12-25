@@ -1,7 +1,9 @@
 name = "tvbox-source-aggregator"
 main = "src/cf-entry.ts"
 compatibility_date = "2024-12-30"
-compatibility_flags = ["nodejs_compat"]
+# handle_cross_request_promise_resolution：允许后台任务复用跨请求创建的
+# Promise（直播重建去重等），否则原请求结束后该 Promise 永远无法 settle。
+compatibility_flags = ["nodejs_compat", "handle_cross_request_promise_resolution"]
 workers_dev = true
 
 # 自定义域名在 Cloudflare 部署设置 / Worker 域名绑定中管理，不在仓库登记。

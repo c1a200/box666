@@ -10,7 +10,7 @@ import { MemoryCachedStorage, type StorageCache } from './storage/cached';
 import type { Storage } from './storage/interface';
 import { runAggregation } from './aggregator';
 import { probeLiveUrlsBounded } from './core/channel-probe';
-import { livePrepareStateMatchesInputs, loadLivePrepareState, runLivePrepareChunk } from './core/live-prepare';
+import { livePrepareNeedsNewRound, loadLivePrepareState, runLivePrepareChunk } from './core/live-prepare';
 import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
@@ -19,6 +19,7 @@ import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOU
 import { currentAggregationPhase } from './core/logger';
 import {
   beginQualityRun,
+  deferQualitySchedule,
   finishQualityRun,
   loadQualityCandidates,
   collectSearchableSites,
@@ -44,6 +45,8 @@ interface CfEnv {
 }
 
 let liveRebuildInFlight: Promise<void> | null = null;
+let liveRebuildStartedAt = 0;
+const LIVE_REBUILD_LOCK_MS = 5 * 60 * 1000;
 const sharedStorageCache: StorageCache = new Map();
 
 function createCachedStorage(env: CfEnv): MemoryCachedStorage {
@@ -57,18 +60,24 @@ function createCachedStorage(env: CfEnv): MemoryCachedStorage {
 }
 
 function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'): Promise<void> {
-  if (!liveRebuildInFlight) {
-    liveRebuildInFlight = rebuildLiveOutput(storage, { reason })
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        console.warn('[live] Background rebuild failed:', error instanceof Error ? error.message : String(error));
-        throw error;
-      })
-      .finally(() => {
-        liveRebuildInFlight = null;
-      });
+  // 同样的原因不能 await 别的请求创建的 Promise：原请求结束后它永远无法
+  // settle。已有重建在跑时，本次请求直接复用“已在重建”的事实即可。
+  if (liveRebuildInFlight && Date.now() - liveRebuildStartedAt < LIVE_REBUILD_LOCK_MS) {
+    return Promise.resolve();
   }
-  return liveRebuildInFlight;
+  liveRebuildStartedAt = Date.now();
+  const started = rebuildLiveOutput(storage, { reason })
+    .then(() => undefined)
+    .catch((error: unknown) => {
+      console.warn('[live] Background rebuild failed:', error instanceof Error ? error.message : String(error));
+      throw error;
+    });
+  let task: Promise<void>;
+  task = started.finally(() => {
+    if (liveRebuildInFlight === task) liveRebuildInFlight = null;
+  });
+  liveRebuildInFlight = task;
+  return task;
 }
 
 function buildConfig(env: CfEnv): AppConfig {
@@ -86,9 +95,24 @@ function buildConfig(env: CfEnv): AppConfig {
   };
 }
 
-const QUALITY_CHUNK_SIZE = 8;
+// 每批处理更多分组：分片越多，状态与质量池的写入次数越多。免费 KV 每天
+// 只有 1000 次写入，16 个分组仍在单次调用的探测预算之内。
+const QUALITY_CHUNK_SIZE = 16;
 const QUALITY_PROBE_VERSION = 3;
+/**
+ * 一轮质量分级最多占用多久。计划时间停留在过去时，每 2 分钟一次的 tick
+ * 会反复判定“到期”；若某个分片一直无法完成，整轮就会无限重跑并把
+ * 免费 KV 写额度烧光。超过这个时长就按已有进度收尾并推进计划。
+ */
+const QUALITY_RUN_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+/** 分片失败后的计划退避，避免每 2 分钟一次的重试把写入额度烧光。 */
+const QUALITY_ERROR_BACKOFF_MS = 30 * 60 * 1000;
+// 只用于同一分片并发执行的守卫；绝不把这里的 Promise 直接交给别的请求 await。
 let qualityChunkInFlight: Promise<void> | null = null;
+let qualityChunkStartedAt = 0;
+let qualityChunkToken: symbol | null = null;
+/** 分片锁的过期时间：异常未清理时不能永久阻塞后续分片。 */
+const QUALITY_CHUNK_LOCK_MS = 5 * 60 * 1000;
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -385,14 +409,31 @@ async function runAggregationTracked(
   }
 }
 
-/** CF 单次执行一个分片；到期时自动开始新的一轮，running 时继续游标。 */
+/**
+ * CF 单次执行一个分片；到期时自动开始新的一轮，running 时继续游标。
+ *
+ * 已有一个分片在跑时，本 tick 直接跳过而不是去 await 别人创建的 Promise：
+ * 原请求结束后，那个 Promise 在 Cloudflare 上永远无法 settle，等待它的
+ * 请求会抛 "This promise was created by a request that has since ended"，
+ * 于是一个分片都没推进，却每个 tick 都写一次错误状态，单日就能把免费
+ * KV 的写入额度烧光。锁带过期时间，避免异常未清理时永久阻塞。
+ */
 function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
-  if (!qualityChunkInFlight) {
-    qualityChunkInFlight = advanceQualityChunk(storage, requestedMode, timezone).finally(() => {
-      qualityChunkInFlight = null;
-    });
+  if (qualityChunkInFlight && Date.now() - qualityChunkStartedAt < QUALITY_CHUNK_LOCK_MS) {
+    console.log('[quality] Chunk already in flight; skipping this tick');
+    return Promise.resolve();
   }
-  return qualityChunkInFlight;
+  const token = Symbol('quality-chunk');
+  qualityChunkToken = token;
+  qualityChunkStartedAt = Date.now();
+  const work = advanceQualityChunk(storage, requestedMode, timezone);
+  const release = () => {
+    if (qualityChunkToken !== token) return;
+    qualityChunkToken = null;
+    qualityChunkInFlight = null;
+  };
+  qualityChunkInFlight = work.then(release, release);
+  return work;
 }
 
 async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
@@ -408,10 +449,25 @@ async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQuali
     // 每两分钟一次 PUT，单日就足以耗尽免费 KV 配额。
     return;
   }
-  const resuming = status.state === 'running';
+  // 失败的分片也要从已落盘的游标续跑：每次失败都从 0 重来会重复探测、
+  // 重复写质量池，而分片本身是幂等的，游标有效时继续推进才不浪费额度。
+  const resumableCursor = (status.cursor || 0) > 0
+    && status.batchSize === QUALITY_CHUNK_SIZE
+    && status.probeVersion === QUALITY_PROBE_VERSION;
+  const resuming = status.state === 'running' || (status.state === 'error' && resumableCursor);
   if (!resuming && !requestedMode && !dueMode) return;
   const mode: SearchQualityRunMode = requestedMode
     || (resuming && status.mode ? status.mode : (dueMode || 'candidate'));
+  if (resuming) {
+    const startedMs = status.startedAt ? Date.parse(status.startedAt) : Number.NaN;
+    if (!Number.isFinite(startedMs) || Date.now() - startedMs >= QUALITY_RUN_MAX_AGE_MS) {
+      // 长时间未完成的轮次不再无限重跑：收尾并推进计划，避免每个 tick
+      // 都重置游标、重复写入质量池与状态。
+      await finishQualityRun(storage, status.processed || 0, status.total || 0, true, mode, timezone);
+      console.log('[quality] Abandoned stale run after ' + QUALITY_RUN_MAX_AGE_MS + 'ms; schedule advanced');
+      return;
+    }
+  }
   const compatibleCursor = resuming && status.batchSize === QUALITY_CHUNK_SIZE
     && status.probeVersion === QUALITY_PROBE_VERSION;
   const cursor = compatibleCursor ? (status.cursor || 0) : 0;
@@ -557,15 +613,26 @@ export default {
 
     const qualityStatus = await loadQualityStatus(storage);
     const qualityDueMode = await resolveQualityRunMode(storage, new Date(), config.qualityTimezone);
-    const qualityActive = qualityDueMode !== null || qualityStatus.state === 'running';
+    // 失败但已落盘游标的轮次同样要续跑；否则断点会一直停在原地，
+    // 而计划时间又已经退避到未来，本轮永远等不到收尾。
+    const qualityResumable = qualityStatus.state === 'running'
+      || (qualityStatus.state === 'error' && (qualityStatus.cursor || 0) > 0);
+    const qualityActive = qualityDueMode !== null || qualityResumable;
     if (qualityActive) {
       // Give grading its own invocation budget instead of competing with live
       // preparation, and keep advancing even while live inputs remain pending.
       ctx.waitUntil(runQualityChunkWithStatus(storage, undefined, config.qualityTimezone).catch(async (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
-        if (qualityStatus.state !== 'error' || qualityStatus.error !== message) {
+        const latest = await loadQualityStatus(storage).catch(() => qualityStatus);
+        if (latest.state !== 'error' || latest.error !== message) {
           await updateQualityStatus(storage, { state: 'error', error: message, finishedAt: new Date().toISOString() })
             .catch(() => undefined);
+        }
+        // 已落盘游标时下个 tick 直接从断点续跑，不再重复探测整轮；
+        // 只有一点进展都没有的失败才把计划退避到未来，避免计划时间一直
+        // 停在过去、每个 tick 都重开一轮把写入额度烧光。
+        if ((latest.cursor || 0) === 0) {
+          await deferQualitySchedule(storage, QUALITY_ERROR_BACKOFF_MS).catch(() => undefined);
         }
       }));
       return;
@@ -589,8 +656,7 @@ export default {
     const livePrepareInputs = await loadLivePrepareInputs(storage);
     const livePrepareActive = !!livePrepareInputs
       && livePrepareInputs.sources.length > 0
-      && !(livePrepareState?.complete === true
-        && livePrepareStateMatchesInputs(livePrepareState, livePrepareInputs));
+      && livePrepareNeedsNewRound(livePrepareState, livePrepareInputs);
     if (!livePrepareActive && !maintenanceDue) return;
 
     ctx.waitUntil(

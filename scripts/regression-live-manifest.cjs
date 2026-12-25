@@ -1,6 +1,9 @@
 const path = require('path');
 const { buildSync } = require('esbuild');
 
+// 写入计数是线上诊断功能；回归里关闭它，避免干扰按 key 统计的写入断言。
+process.env.KV_WRITE_STATS = 'off';
+
 const root = path.resolve(__dirname, '..');
 const outfile = path.join(root, '.tmp-regression-build', 'live-source.cjs');
 const qualityOutfile = path.join(root, '.tmp-regression-build', 'live-quality.cjs');
@@ -45,6 +48,8 @@ buildSync({
 
 const {
   buildPreparedLiveGroups,
+  LIVE_PREPARE_REUSE_WINDOW_MS,
+  livePrepareNeedsNewRound,
   livePrepareStateMatchesInputs,
   prepareLiveSourcesChunk,
   runLivePrepareChunk,
@@ -2277,19 +2282,123 @@ function testLivePrepareInputFreshness() {
     'complete state with the same signature and input timestamp must be reusable',
   );
   assert(
-    !livePrepareStateMatchesInputs(state, {
+    livePrepareStateMatchesInputs(state, {
       ...inputSet,
       updatedAt: '2026-11-24T02:00:00.000Z',
     }),
-    'a newer input timestamp must force a new prepare round even when URLs are unchanged',
+    'a newer input timestamp must not force a new prepare round when URLs are unchanged',
   );
   assert(
-    !livePrepareStateMatchesInputs({ ...state, inputUpdatedAt: '' }, inputSet),
-    'legacy complete state without an input timestamp must not be reused',
+    livePrepareStateMatchesInputs({ ...state, inputUpdatedAt: '' }, inputSet),
+    'the input timestamp is diagnostic only and must not gate reuse',
+  );
+  const freshNow = Date.parse('2026-11-24T01:05:00.000Z');
+  assert(
+    !livePrepareNeedsNewRound(state, { ...inputSet, updatedAt: '2026-11-24T02:00:00.000Z' }, freshNow),
+    'a complete round inside the reuse window must be reused instead of re-downloading every source',
+  );
+  assert(
+    livePrepareNeedsNewRound(state, inputSet, freshNow + LIVE_PREPARE_REUSE_WINDOW_MS + 60000),
+    'a complete round older than the reuse window must start a new round',
+  );
+  assert(
+    livePrepareNeedsNewRound(
+      { ...state, updatedAt: new Date(freshNow - LIVE_PREPARE_REUSE_WINDOW_MS).toISOString() },
+      inputSet,
+      freshNow,
+    ),
+    'the reuse window boundary must open a new round',
+  );
+  assert(
+    livePrepareNeedsNewRound({ ...state, updatedAt: 'not-a-timestamp', complete: true }, inputSet, freshNow),
+    'legacy state without a parseable timestamp must recover with a fresh round',
+  );
+  assert(
+    livePrepareNeedsNewRound(state, {
+      ...inputSet,
+      signature: 'https://live.example/changed.m3u',
+    }, freshNow),
+    'a changed source signature must force a new prepare round',
   );
 }
 
 // ── 18e. 当前测速为空只影响本轮下发，不撤销成熟正文 ──
+// ── 18d. 源集合不变时，每日聚合不得重新下载全部直播源 ──
+async function testUnchangedSignatureSkipsFullReprepare() {
+  const originalFetch = global.fetch;
+  const inputs = Array.from({ length: 3 }, (_, index) => ({
+    name: '稳定源' + index,
+    url: 'https://live.example/stable-' + index + '.txt',
+    isAggregated: true,
+  }));
+  const signature = inputs.map((source) => source.url).sort().join('\n');
+  const sourceText = [
+    '央视,#genre#',
+    ...Array.from({ length: 5 }, (_, index) => 'CCTV-' + (index + 1) + ',http://stable.example/cctv-' + index + '.m3u8'),
+  ].join('\n');
+  let fetchCalls = 0;
+  global.fetch = async () => {
+    fetchCalls++;
+    return new Response(sourceText, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  };
+  try {
+    const memory = new Map();
+    const writes = [];
+    const startedAt = new Date().toISOString();
+    const nextAggregationAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const storage = {
+      async get(key) { return memory.has(key) ? memory.get(key) : null; },
+      async put(key, value) {
+        writes.push(key);
+        memory.set(key, String(value));
+      },
+    };
+    memory.set('live_prepare_inputs', JSON.stringify({
+      updatedAt: startedAt,
+      signature,
+      sourceCount: inputs.length,
+      sources: inputs,
+    }));
+    for (let tick = 0; tick < inputs.length; tick++) {
+      await prepareLiveSourcesChunk(inputs, storage, {
+        batchSize: 1,
+        timeoutMs: 1000,
+        concurrency: 1,
+        channelSpeedMap: {},
+      });
+    }
+    const completed = JSON.parse(memory.get('live_prepare_state'));
+    assert(completed.complete === true && completed.cursor === inputs.length,
+      'the first round must finish all sources before the reuse check');
+
+    // 聚合每天都会重写输入清单并生成新的 updatedAt；URL 不变时必须复用。
+    memory.set('live_prepare_inputs', JSON.stringify({
+      updatedAt: nextAggregationAt,
+      signature,
+      sourceCount: inputs.length,
+      sources: inputs,
+    }));
+    const callsBefore = fetchCalls;
+    const writesBefore = writes.length;
+    const reused = await runLivePrepareChunk(storage, { batchSize: 1, timeoutMs: 1000, concurrency: 1, deferRebuild: true });
+    assert(reused.state.complete === true && reused.state.cursor === inputs.length,
+      'an unchanged signature must reuse the completed prepare state');
+    assert(fetchCalls === callsBefore,
+      'an unchanged signature must not re-download live sources');
+    assert(writes.length === writesBefore,
+      'reusing a completed prepare round must not consume KV writes');
+
+    const stateWritesBefore = writes.filter((key) => key === 'live_prepare_state').length;
+    await runLivePrepareChunk(storage, { batchSize: 1, timeoutMs: 1000, concurrency: 1, deferRebuild: true });
+    assert(
+      writes.filter((key) => key === 'live_prepare_state').length === stateWritesBefore,
+      'a no-op prepare tick must not rewrite live_prepare_state just to refresh its timestamp',
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+}
+
 async function testEmptyProbeDoesNotRevokeMatureText() {
   const originalFetch = global.fetch;
   const sourceUrl = 'https://live.example/mature-probe.m3u';
@@ -2438,8 +2547,8 @@ async function testMatureInvalidSourceRecoversAfterFreshPrepare() {
     const persisted = JSON.parse(memory.get('live_prepare_state'));
     const manifest = JSON.parse(memory.get('live_proxy_manifest'));
     const recovered = manifest.entries.find((item) => item.key === sourceKey);
-    assert(persisted.inputUpdatedAt === '2026-11-24T03:00:00.000Z',
-      'the fresh prepare round must persist the input timestamp');
+    assert(persisted.sourceSignature === sourceUrl && persisted.complete === true,
+      'the recovery round must complete against the persisted source signature');
     assert(result.state.complete === true && result.state.ready === 1,
       'a mature source recovered from a fresh download must complete as ready');
     assert(recovered?.textReady === true,
@@ -3302,6 +3411,7 @@ async function main() {
   await testQualityGateFailuresStayTransient();
   await testForceRefreshBypassesCachedLiveText();
   testLivePrepareInputFreshness();
+  await testUnchangedSignatureSkipsFullReprepare();
   await testEmptyProbeDoesNotRevokeMatureText();
   await testMatureInvalidSourceRecoversAfterFreshPrepare();
   await testRecoverableProbeFailuresSurvivePrebuild();
@@ -3357,7 +3467,7 @@ async function main() {
       cursor: 1,
       sourceSignature: deferredUrl,
       inputUpdatedAt: '2026-11-24T04:00:00.000Z',
-      updatedAt: '2026-11-24T04:00:01.000Z',
+      updatedAt: new Date().toISOString(),
       processed: 1,
       total: 1,
       ready: 1,
