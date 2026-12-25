@@ -582,6 +582,24 @@ export class KVStorage implements Storage {
       return null;
     }
   }
+
+  /**
+   * 账号级写入用量快照：先同步一次落盘计数，再叠加本 isolate 的增量。
+   * 诊断接口是异步的，用它替换 getDiagnostics 里仅凭当前 isolate 的估算，
+   * 冷启动的实例也能看到接近真实的当日用量，而不是先显示 0。
+   */
+  async getAccountWriteUsage(): Promise<{
+    day: string;
+    used: number;
+    budget: number;
+    hardLimit: number;
+    remaining: number;
+  }> {
+    const day = this.writeStatsDay;
+    const used = await this.writesUsedToday(day);
+    const budget = dailyWriteBudget();
+    return { day, used, budget, hardLimit: hardWriteLimit(), remaining: Math.max(0, budget - used) };
+  }
 }
 
 export interface KVWriteBudgetStatus {

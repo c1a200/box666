@@ -1888,6 +1888,19 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'Unauthorized' }, 401);
     }
     const diagnostics = await rawStorage.getDiagnostics?.({ includeWriteStats: c.req.query('writeStats') === '1' });
+    // 诊断是异步的：这里同步一次账号级落盘计数，避免冷启动的 isolate 先把
+    // kvWriteUsedToday 显示成 0，误导配额判断。
+    const usage = await (rawStorage as {
+      getAccountWriteUsage?: () => Promise<{
+        used: number; budget: number; hardLimit: number; remaining: number;
+      }>;
+    }).getAccountWriteUsage?.();
+    if (usage && diagnostics) {
+      diagnostics.kvWriteUsedToday = usage.used;
+      diagnostics.kvWriteDailyBudget = usage.budget;
+      diagnostics.kvWriteHardLimit = usage.hardLimit;
+      diagnostics.kvWriteBudgetRemaining = usage.remaining;
+    }
     // 当前实例的计数在重启后会归零，附带持久化的账号级累计值才能看清真实用量。
     const storedWriteStats = rawStorage.getStoredWriteStats ? await rawStorage.getStoredWriteStats() : null;
     return c.json({ ...(diagnostics || { mode: 'direct', remoteConfigured: false }), storedWriteStats });
