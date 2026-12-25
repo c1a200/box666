@@ -26,4 +26,9 @@ FETCH_TIMEOUT_MS = "5000"   # 抓取配置 JSON 超时（毫秒）
 SPEED_TEST_CONCURRENCY = "8"        # CF 保守并发（Render 可上调）
 SPEED_TEST_BUDGET_MS = "30000"      # CF 单批预算（毫秒，避免超过 Worker 时长上限）
 QUALITY_TIMEZONE = "Asia/Shanghai"  # 质量分级调度时区（IANA 名称）
+# 免费 KV 每天 1000 次写入：软键（诊断/测速/JAR 缓存/单源正文）到 600 次即停，
+# 其余键到同一硬上限后让路，配置与下发产物不受限。按需用下面两个变量收紧。
+# KV_WRITE_DAILY_BUDGET = "600"
+# KV_WRITE_HARD_LIMIT = "600"
+# KV_QUALITY_WRITE_BUDGET = "400"   # 质量分级在总写入到多少次时让路
 # LIVE_MAINTENANCE_INTERVAL_HOURS = "6"  # 显式改为每 6 小时；默认 24

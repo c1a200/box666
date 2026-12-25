@@ -4,6 +4,7 @@ import { createApp } from './routes';
 import {
   KVStorage,
   isKVWriteQuotaCoolingDown,
+  kvWriteBudgetStatus,
   registerDefaultKVWriteQuotaControl,
 } from './storage/kv';
 import { MemoryCachedStorage, type StorageCache } from './storage/cached';
@@ -43,6 +44,7 @@ interface CfEnv {
   SPEED_TEST_BUDGET_MS?: string;
   QUALITY_TIMEZONE?: string;
   LIVE_MAINTENANCE_INTERVAL_HOURS?: string;
+  KV_QUALITY_WRITE_BUDGET?: string;
 }
 
 let liveRebuildInFlight: Promise<void> | null = null;
@@ -575,6 +577,12 @@ export default {
     if (await isKVWriteQuotaCoolingDown(env.TVBOX_KV)) return;
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
+    // 免费 KV 每天 1000 次写入。可选工作（质量分级）必须在配额见底前主动
+    // 让路，把剩余额度留给每日聚合与直播产物，否则 put 会开始返回 429。
+    const writeBudget = await kvWriteBudgetStatus(env.TVBOX_KV).catch(() => null);
+    // 质量分级是可选项里最耗写的：默认到 400 次就让路，把余量留给每日聚合、
+    // 直播正文准备与下发产物。
+    const qualityWriteBudget = Number(env.KV_QUALITY_WRITE_BUDGET || 400);
 
     // 聚合优先：先判断聚合是否到期，避免质量分片长期占用 cron 而饿死聚合。
     const [intervalRaw, cronTimeRaw, lastUpdateRaw] = await Promise.all([
@@ -638,6 +646,14 @@ export default {
       || (qualityStatus.state === 'error' && (qualityStatus.cursor || 0) > 0);
     const qualityActive = qualityDueMode !== null || qualityResumable;
     if (qualityActive) {
+      // 质量分级是可选工作：配额已吃到阈值就整片跳过，而不是写一半再卡死。
+      // 聚合优先级更高（上面已先行返回），剩余额度必须留给聚合与直播产物。
+      if (writeBudget && writeBudget.used >= qualityWriteBudget) {
+        console.log('[scheduled] Quality grading skipped: KV writes used '
+          + writeBudget.used + '/' + writeBudget.budget
+          + ' (quality threshold ' + qualityWriteBudget + ')');
+        return;
+      }
       // Give grading its own invocation budget instead of competing with live
       // preparation, and keep advancing even while live inputs remain pending.
       ctx.waitUntil(runQualityChunkWithStatus(storage, undefined, config.qualityTimezone).catch(async (err: unknown) => {
@@ -677,6 +693,13 @@ export default {
       && livePrepareInputs.sources.length > 0
       && livePrepareNeedsNewRound(livePrepareState, livePrepareInputs);
     if (!livePrepareActive && !maintenanceDue) return;
+    // 正文准备每个分片都要写一批 live_txt，配额见底时整轮跳过：既不浪费
+    // 子请求，也不会把已经写不动的状态写坏，下个 UTC 日从原游标继续。
+    if (livePrepareActive && writeBudget?.exhausted) {
+      console.log('[scheduled] Live prepare skipped: KV writes used '
+        + writeBudget.used + '/' + writeBudget.budget);
+      return;
+    }
 
     ctx.waitUntil(
       (async () => {
@@ -704,17 +727,21 @@ export default {
           // 正文准备期间只推进游标，不叠加有界测速：每轮测速都会发布新的
           // 速度快照（带新时间戳），会把等待正文的这段时间变成额外写入。
           if (!maintenanceDue) return;
+          if (writeBudget?.exhausted) return;
           await probeLiveUrlsBounded(storage, {
-            maxUrls: 16,
+            maxUrls: 8,
             timeoutMs: 3000,
             concurrency: 4,
             budgetMs: 12000,
           });
           return;
         }
-        // 免费 Worker：前沿优先，一次最多 56 条；失败线路仅在重试到期后参与。
+        // 免费 Worker：前沿优先，一次最多 32 条；失败线路仅在重试到期后参与。
+        // 每轮测速会刷新速度快照（值必然变化，无法靠比较跳过），因此条数本身
+        // 就是写入成本，配额见底时整轮跳过。
+        if (writeBudget?.exhausted) return;
         await probeLiveUrlsBounded(storage, {
-          maxUrls: 56,
+          maxUrls: 32,
           timeoutMs: 3000,
           concurrency: 5,
           budgetMs: 25000,

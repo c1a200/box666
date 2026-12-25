@@ -251,6 +251,68 @@ function fixture(legacyCursor = 0) {
       && await activePrepare.kv.get('channel_quality_snapshot') === 'old',
     'active prepare ticks must preserve merge report and quality snapshot bytes');
 
+    // 账号级写入已越过预算线：可选工作（质量分级、直播准备）必须整轮让路，
+    // 否则免费 KV 每天 1000 次的额度会被后台循环写穿，put 全部变成 429。
+    const exhausted = fixture();
+    const exhaustedDay = new Date().toISOString().slice(0, 10);
+    await exhausted.kv.put('kv_write_stats', JSON.stringify({ day: exhaustedDay, count: 700, byKey: {} }));
+    await exhausted.kv.put('search_quality_schedule', JSON.stringify({
+      enabled: true,
+      timezone: 'Asia/Shanghai',
+      times: ['00:00'],
+      nextRunAt: new Date(Date.now() - 60_000).toISOString(),
+      nextFullRunAt: new Date(Date.now() - 60_000).toISOString(),
+      repeatDays: 1,
+      fullRepeatDays: 7,
+    }));
+    await exhausted.kv.put('live_prepare_state', JSON.stringify({
+      cursor: 0,
+      sourceSignature: 'stale-signature',
+      inputUpdatedAt: new Date().toISOString(),
+      updatedAt: '2020-01-01T00:00:01.000Z',
+      processed: 0,
+      total: 26,
+      ready: 0,
+      failed: 0,
+      complete: false,
+    }));
+    const exhaustedWrites = exhausted.kv.putCalls;
+    let exhaustedFetches = 0;
+    global.fetch = async () => {
+      exhaustedFetches++;
+      throw new Error('a tick over the KV write budget must not run optional work');
+    };
+    await exhausted.worker.scheduled({ scheduledTime: Date.now() }, exhausted.env, exhausted.ctx);
+    await Promise.all(exhausted.tasks);
+    assert(exhausted.kv.putCalls === exhaustedWrites && exhaustedFetches === 0,
+      'once the account KV write budget is spent, quality and live preparation must both stand down');
+
+    const exhaustedPrepare = fixture();
+    await exhaustedPrepare.kv.put('kv_write_stats', JSON.stringify({ day: exhaustedDay, count: 700, byKey: {} }));
+    await exhaustedPrepare.kv.put('search_quality_schedule', JSON.stringify({ enabled: false, timezone: 'Asia/Shanghai' }));
+    await exhaustedPrepare.kv.put('search_quality_status', JSON.stringify({ state: 'done', cursor: 20, total: 20 }));
+    await exhaustedPrepare.kv.put('live_prepare_state', JSON.stringify({
+      cursor: 0,
+      sourceSignature: 'stale-signature',
+      inputUpdatedAt: new Date().toISOString(),
+      updatedAt: '2020-01-01T00:00:01.000Z',
+      processed: 0,
+      total: 26,
+      ready: 0,
+      failed: 0,
+      complete: false,
+    }));
+    const exhaustedPrepareWrites = exhaustedPrepare.kv.putCalls;
+    let exhaustedPrepareFetches = 0;
+    global.fetch = async () => {
+      exhaustedPrepareFetches++;
+      throw new Error('live preparation must not run over the KV write budget');
+    };
+    await exhaustedPrepare.worker.scheduled({ scheduledTime: Date.now() }, exhaustedPrepare.env, exhaustedPrepare.ctx);
+    await Promise.all(exhaustedPrepare.tasks);
+    assert(exhaustedPrepare.kv.putCalls === exhaustedPrepareWrites && exhaustedPrepareFetches === 0,
+      'live preparation must not download or write while the KV write budget is spent');
+
     const shared = fixture();
     const commonSites = Array.from({ length: 400 }, (_, index) => ({
       key: 'shared-' + index, name: 'Shared ' + index, type: 3, api: 'csp_Test', searchable: 1,

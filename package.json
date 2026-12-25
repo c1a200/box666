@@ -28,6 +28,7 @@
     "check:live-block-ui": "node scripts/regression-live-block-ui.cjs",
     "check:live-block-persistence": "node scripts/regression-live-block-persistence.cjs",
     "check:dirty": "node scripts/regression-dirty-marker.cjs",
+    "check:kv-budget": "node scripts/regression-kv-write-budget.cjs",
     "check:channel-quality": "node scripts/regression-channel-quality.cjs",
     "audit:sources": "node scripts/audit-delivered-sources.cjs"
   },

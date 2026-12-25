@@ -2520,20 +2520,28 @@ export function createApp(deps: AppDeps): Hono {
     }
     const mode: SearchQualityRunMode = c.req.query('mode') === 'candidate' ? 'candidate' : 'full';
     const trace: string[] = [];
-    // 平台掐断时进程直接消失，来不及返回响应；每个阶段都先落盘一份，
-    // 事后再读这段记录就知道最后跑到了哪里。
+    // 平台掐断时进程直接消失，来不及返回响应；按阶段落盘可以事后定位卡点。
+    // 但一次分片有十几个阶段，逐条落盘就是十几次写入，这里按 5 条一批落盘，
+    // 结束时再补一份最终记录，写入量降到原来的 1/5。
+    let persistedLabels = 0;
+    const persistTrace = () => {
+      persistedLabels = trace.length;
+      void storage.put(KV_QUALITY_DEBUG_TRACE, JSON.stringify(trace)).catch(() => undefined);
+    };
     const sink: ChunkTrace = {
       push(label: string) {
         trace.push(label);
-        void storage.put(KV_QUALITY_DEBUG_TRACE, JSON.stringify(trace)).catch(() => undefined);
+        if (trace.length - persistedLabels >= 5) persistTrace();
       },
     };
     const startedAt = Date.now();
     try {
       await deps.triggerQuality(mode, sink);
+      if (trace.length !== persistedLabels) persistTrace();
       return c.json({ success: true, elapsedMs: Date.now() - startedAt, trace });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
+      if (trace.length !== persistedLabels) persistTrace();
       return c.json({ success: false, elapsedMs: Date.now() - startedAt, trace, error: message }, 500);
     }
   });
