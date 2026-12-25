@@ -122,6 +122,8 @@ const CONFIG_RESPONSE_INDEPENDENT_KEYS = new Set([
   'site_upstream_map',
   'jar_url_index',
   'jar_ready_index',
+  // 版本戳本身就是配置响应缓存键的一部分，写入时无需清空已生成的正文。
+  'config_revision',
 ]);
 const CONFIG_RESPONSE_INDEPENDENT_PREFIXES = [
   'jar:',
@@ -266,6 +268,12 @@ export class MemoryCachedStorage implements Storage {
     else await this.delegate.put(key, value);
     this.cache.set(key, { value, mtime: Date.now() });
     this.applyConfigResponseWriteImpact(key);
+  }
+
+  // 只给必须立刻感知写入的极小键使用：跳过实例内读缓存直接回源，
+  // 避免“配置版本戳”被 15 秒读缓存拖住，导致保存设置后仍下发旧正文。
+  async getFresh(key: string): Promise<string | null> {
+    return this.delegate.get(key);
   }
 
   async put(key: string, value: string): Promise<void> {

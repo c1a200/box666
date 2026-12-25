@@ -5,7 +5,7 @@ import { MemoryCachedStorage, type RevalidatedConfigResponse } from './storage/c
 export { MemoryCachedStorage };
 import type { Storage } from './storage/interface';
 import type { AppConfig, MacCMSSourceEntry, LiveSourceEntry, NameTransformConfig, EdgeProxyConfig, SearchQualityRunMode, SearchQualitySnapshot } from './core/types';
-import { KV_MERGED_CONFIG, KV_MERGED_CONFIG_FULL, KV_STARTUP_SITE_POOL, KV_MANUAL_SOURCES, KV_LAST_UPDATE, KV_LAST_UPDATE_ERROR, KV_MACCMS_SOURCES, KV_LIVE_SOURCES, KV_LIVE_MERGED_DATA, KV_LIVE_MERGED_TXT, KV_LIVE_MERGED_TXT_FALLBACK, KV_LIVE_MERGED_TXT_VERSION, KV_LIVE_RUNTIME_TXT, KV_LIVE_RUNTIME_TXT_VERSION, KV_LIVE_RUNTIME_EMPTY_AT, KV_BLACKLIST, LIVE_PROXY_TTL, IMG_PROXY_TTL, KV_NAME_TRANSFORM, KV_CRON_INTERVAL, DEFAULT_CRON_INTERVAL, KV_CRON_TIME, DEFAULT_CRON_TIME, isValidCronTime, normalizeCronTime, cronTimeFromSchedule, KV_SOURCE_HEALTH, KV_SPEED_TEST_ENABLED, KV_EDGE_PROXIES, KV_SEARCH_QUOTA_REPORT, KV_PARSE_HEALTH_REPORT, KV_AGG_LOGS, KV_BG_SETTINGS, KV_DEDUP_CONFIG, KV_LIVE_DISABLED, KV_LIVE_MERGE_MODE, KV_IGNORE_AGGREGATED_LIVES, KV_SMART_BASE_URL_ENABLED, KV_SITE_PROBE_DEPTH, KV_SITE_AUTO_CLEAN, KV_SITE_HEALTH_MAP, KV_CHANNEL_MERGED_TREE, KV_CHANNEL_RUNTIME_TREE, KV_CHANNEL_CANDIDATE_URLS, KV_LIVE_TEXT_PREFIX, KV_CREDENTIAL_DISTRIBUTION, KV_SEARCH_QUALITY_CANDIDATES, KV_LIVE_MERGE_REPORT, KV_LIVE_ATTACH_AUTH, KV_LIVE_OUTPUT_FINGERPRINT, KV_CLIENT_AUTH_DISTRIBUTION, KV_SEARCH_QUOTA, KV_SEARCH_QUALITY_POOL, KV_LIVE_DISTRIBUTION, KV_CHANNEL_SPEED_MAP, KV_CHANNEL_QUALITY_SNAPSHOT } from './core/config';
+import { KV_MERGED_CONFIG, KV_MERGED_CONFIG_FULL, KV_STARTUP_SITE_POOL, KV_MANUAL_SOURCES, KV_LAST_UPDATE, KV_LAST_UPDATE_ERROR, KV_CONFIG_REVISION, KV_MACCMS_SOURCES, KV_LIVE_SOURCES, KV_LIVE_MERGED_DATA, KV_LIVE_MERGED_TXT, KV_LIVE_MERGED_TXT_FALLBACK, KV_LIVE_MERGED_TXT_VERSION, KV_LIVE_RUNTIME_TXT, KV_LIVE_RUNTIME_TXT_VERSION, KV_LIVE_RUNTIME_EMPTY_AT, KV_BLACKLIST, LIVE_PROXY_TTL, IMG_PROXY_TTL, KV_NAME_TRANSFORM, KV_CRON_INTERVAL, DEFAULT_CRON_INTERVAL, KV_CRON_TIME, DEFAULT_CRON_TIME, isValidCronTime, normalizeCronTime, cronTimeFromSchedule, KV_SOURCE_HEALTH, KV_SPEED_TEST_ENABLED, KV_EDGE_PROXIES, KV_SEARCH_QUOTA_REPORT, KV_PARSE_HEALTH_REPORT, KV_AGG_LOGS, KV_BG_SETTINGS, KV_DEDUP_CONFIG, KV_LIVE_DISABLED, KV_LIVE_MERGE_MODE, KV_IGNORE_AGGREGATED_LIVES, KV_SMART_BASE_URL_ENABLED, KV_SITE_PROBE_DEPTH, KV_SITE_AUTO_CLEAN, KV_SITE_HEALTH_MAP, KV_CHANNEL_MERGED_TREE, KV_CHANNEL_RUNTIME_TREE, KV_CHANNEL_CANDIDATE_URLS, KV_LIVE_TEXT_PREFIX, KV_CREDENTIAL_DISTRIBUTION, KV_SEARCH_QUALITY_CANDIDATES, KV_LIVE_MERGE_REPORT, KV_LIVE_ATTACH_AUTH, KV_LIVE_OUTPUT_FINGERPRINT, KV_CLIENT_AUTH_DISTRIBUTION, KV_SEARCH_QUOTA, KV_SEARCH_QUALITY_POOL, KV_LIVE_DISTRIBUTION, KV_CHANNEL_SPEED_MAP, KV_CHANNEL_QUALITY_SNAPSHOT } from './core/config';
 import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from './core/base-url';
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
@@ -507,13 +507,36 @@ export function createApp(deps: AppDeps): Hono {
     await Promise.all(keys.map((key) => storage.get(key).catch(() => null)));
   }
 
+  // 配置版本戳参与下发缓存键，必须绕过 15 秒读缓存直接回源；同一请求内
+  // 重复读取没有意义，用一个很短的记忆合并掉。
+  const CONFIG_REVISION_MEMO_MS = 500;
+  let configRevisionMemo: { value: string; at: number } | null = null;
+
+  async function readConfigRevisionFresh(): Promise<string> {
+    const now = Date.now();
+    if (configRevisionMemo && now - configRevisionMemo.at < CONFIG_REVISION_MEMO_MS) {
+      return configRevisionMemo.value;
+    }
+    const read = storage.getFresh
+      ? storage.getFresh(KV_CONFIG_REVISION)
+      : storage.get(KV_CONFIG_REVISION);
+    const value = ((await read.catch(() => null)) || '').trim();
+    configRevisionMemo = { value, at: now };
+    return value;
+  }
+
   async function prefetchClientContextStorage(): Promise<void> {
-    await prefetchStorageKeys([
-      KV_CLIENT_AUTH_DISTRIBUTION,
-      KV_CREDENTIAL_DISTRIBUTION,
-      KV_LIVE_MERGE_MODE,
-      KV_LAST_UPDATE,
-      ...(config.baseUrlMode === 'local' ? [KV_SMART_BASE_URL_ENABLED] : []),
+    await Promise.all([
+      prefetchStorageKeys([
+        KV_CLIENT_AUTH_DISTRIBUTION,
+        KV_CREDENTIAL_DISTRIBUTION,
+        KV_LIVE_MERGE_MODE,
+        KV_LAST_UPDATE,
+        ...(config.baseUrlMode === 'local' ? [KV_SMART_BASE_URL_ENABLED] : []),
+      ]),
+      // 版本戳必须绕过读缓存，因此和客户端上下文放在同一个往返里取回，
+      // 冷启动路径不会因此多一次 KV 往返。
+      readConfigRevisionFresh(),
     ]);
   }
 
@@ -553,6 +576,9 @@ export function createApp(deps: AppDeps): Hono {
 
   async function markOutputDirty(): Promise<void> {
     await setDirtyMarker(storage);
+    // 刷新下发版本戳：配置正文的实例内缓存与 CF 边缘缓存都用它做键，
+    // 保存设置后第一次请求就会重建配置，而不是等缓存窗口过期。
+    await storage.put(KV_CONFIG_REVISION, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     // 旧运行输出与负缓存必须先失效，避免新策略/新清单被旧快速路径遮蔽。
     await storage.put(KV_LIVE_RUNTIME_EMPTY_AT, '');
     await storage.put(KV_LIVE_OUTPUT_FINGERPRINT, '');
@@ -1387,7 +1413,9 @@ export function createApp(deps: AppDeps): Hono {
     return parsed;
   }
 
-  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=60';
+  // 下发数量等设置必须“保存即可见”。配置响应正文由版本戳控制，这里要求
+  // 客户端与中间缓存每次都回源确认；正文未变化时靠 ETag 返回 304，代价很小。
+  const CONFIG_RESPONSE_CACHE_CONTROL = 'no-cache';
 
   async function configEtag(body: string): Promise<string> {
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
@@ -1518,11 +1546,11 @@ export function createApp(deps: AppDeps): Hono {
   }
 
   async function configRevision(): Promise<string> {
-    try {
-      return (await storage.get(KV_LAST_UPDATE)) || '';
-    } catch {
-      return '';
-    }
+    const [lastUpdate, revisionToken] = await Promise.all([
+      storage.get(KV_LAST_UPDATE).catch(() => null),
+      readConfigRevisionFresh(),
+    ]);
+    return revisionToken ? `${lastUpdate || ''}|${revisionToken}` : (lastUpdate || '');
   }
 
   // ─── 主配置 ────────────────────────────────────────────

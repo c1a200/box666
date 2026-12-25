@@ -10,7 +10,10 @@ const CACHED_AT_HEADER = 'X-TVBox-Edge-Cached-At';
 const ORIGIN_CACHE_CONTROL_HEADER = 'X-TVBox-Origin-Cache-Control';
 // 内部存储键带 schema 版本，部署后可绕过历史坏缓存；该参数只给 Cache API 使用，
 // 不会出现在回源请求或客户端响应中。
-const CONFIG_EDGE_CACHE_SCHEMA = 'v2';
+const CONFIG_EDGE_CACHE_SCHEMA = 'v3';
+// 配置版本戳参数：管理端保存设置后版本戳立刻变化，所有边缘节点在下一次
+// 请求时自然换键，不必等 TTL 或旧正文窗口过期。
+const CONFIG_EDGE_REVISION_PARAM = '__tvbox_edge_rev';
 const CONFIG_PATH_RE = /^(?:\/|\/(?:index\.json|config-full\.json)|\/auth\/[^/]+(?:\/(?:index\.json|config-full\.json))?\/?)$/;
 const LIVE_AGGREGATE_PATH_RE = /^(?:\/(?:live|lives|live-config)|\/auth\/[^/]+\/(?:live|lives|live-config))\/?$/;
 const LIVE_SOURCE_PATH_RE = /^(?:\/auth\/[^/]+)?\/(?:live|lives)\/[^/]+$/;
@@ -34,6 +37,9 @@ export interface ConfigEdgeCacheOptions {
   maxBodyBytes?: number;
   // 只有 CF Worker 的分离式直播入口启用；Render 的 /live/<key> 是播放代理。
   cacheLiveSourceEntries?: boolean;
+  // 下发配置版本戳。管理端保存设置后它会立刻变化，从而让所有边缘节点在
+  // 下一次请求时换键重建配置，而不是继续返回旧正文。
+  configRevision?: () => string | Promise<string>;
 }
 
 type ConfigCompute = (request?: Request) => Response | Promise<Response>;
@@ -102,9 +108,10 @@ function backgroundRefreshRequest(request: Request): Request {
   });
 }
 
-function edgeCacheStorageRequest(request: Request): Request {
+function edgeCacheStorageRequest(request: Request, revision = ''): Request {
   const url = new URL(configEdgeCacheUrl(request));
   url.searchParams.set('__tvbox_edge_cache', CONFIG_EDGE_CACHE_SCHEMA);
+  if (revision) url.searchParams.set(CONFIG_EDGE_REVISION_PARAM, revision);
   return new Request(url.toString(), { method: 'GET' });
 }
 
@@ -153,6 +160,20 @@ function resolveMaxBodyBytes(value: number | undefined): number {
     return Math.floor(value);
   }
   return DEFAULT_MAX_CACHEABLE_BODY_BYTES;
+}
+
+async function resolveConfigRevision(
+  source?: () => string | Promise<string>,
+): Promise<string> {
+  if (!source) return '';
+  try {
+    const value = await source();
+    return typeof value === 'string' ? value.trim().slice(0, 96) : '';
+  } catch {
+    // 版本戳读取失败时退回不带版本戳的键：宁可继续用旧缓存，
+    // 也不要让配置下发因此失败。
+    return '';
+  }
 }
 
 function responseWithBytes(
@@ -432,7 +453,9 @@ export async function serveConfigWithEdgeCache(
   const staleMs = options.staleWhileRevalidateMs
     ?? (live ? LIVE_EDGE_STALE_TTL_MS : CONFIG_EDGE_STALE_TTL_MS);
   const maxBodyBytes = resolveMaxBodyBytes(options.maxBodyBytes);
-  const cacheRequest = edgeCacheStorageRequest(request);
+  // 直播入口的变化节奏和配置不同，不参与版本戳换键。
+  const revision = live ? '' : await resolveConfigRevision(options.configRevision);
+  const cacheRequest = edgeCacheStorageRequest(request, revision);
 
   try {
     const cached = await cache.match(cacheRequest);

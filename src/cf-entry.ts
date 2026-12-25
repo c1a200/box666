@@ -16,7 +16,7 @@ import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
 import { serveConfigWithEdgeCache } from './core/config-edge-cache';
-import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
+import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_CONFIG_REVISION, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
 import { currentAggregationPhase } from './core/logger';
 import {
   beginQualityRun,
@@ -60,6 +60,30 @@ function createCachedStorage(env: CfEnv): MemoryCachedStorage {
     15000,
     sharedStorageCache,
   );
+}
+
+// 配置版本戳决定边缘缓存键，必须比 15 秒读缓存更灵敏：否则管理端保存
+// 设置后，节点仍会在旧键上继续返回旧的下发数量。这里只保留 1 秒微缓存
+// 用来合并同一秒内的并发突发，其余请求都直接回源。
+const CONFIG_REVISION_MEMO_MS = 1000;
+const configRevisionMemos = new WeakMap<object, { value: string; at: number }>();
+
+async function readConfigRevision(env: CfEnv, storage: Storage): Promise<string> {
+  const scope = env.TVBOX_KV as unknown as object;
+  const now = Date.now();
+  const memo = configRevisionMemos.get(scope);
+  if (memo && now - memo.at < CONFIG_REVISION_MEMO_MS) return memo.value;
+  try {
+    const read = storage.getFresh
+      ? storage.getFresh(KV_CONFIG_REVISION)
+      : storage.get(KV_CONFIG_REVISION);
+    const value = (await read || '').trim();
+    configRevisionMemos.set(scope, { value, at: now });
+    return value;
+  } catch {
+    // 读取失败时沿用上一次已知版本，避免同一份正文在两个缓存键之间跳。
+    return memo?.value ?? '';
+  }
 }
 
 function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'): Promise<void> {
@@ -568,7 +592,10 @@ export default {
       request,
       ctx,
       (requestOverride = request) => getApp().fetch(requestOverride, env, ctx),
-      { cacheLiveSourceEntries: true },
+      {
+        cacheLiveSourceEntries: true,
+        configRevision: () => readConfigRevision(env, createCachedStorage(env)),
+      },
     );
   },
 

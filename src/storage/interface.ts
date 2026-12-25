@@ -6,6 +6,8 @@ export interface Storage {
   readonly localWriteBackfill?: boolean;
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
+  // 绕过实例内读缓存直接回源，仅用于必须感知最新写入的小键（配置版本戳）。
+  getFresh?(key: string): Promise<string | null>;
   // 绕过“值未变化则跳过写”的优化，仅用于必须确保状态切换落盘的键。
   putForced?(key: string, value: string): Promise<void>;
   getDiagnostics?(options?: { includeWriteStats?: boolean }): Record<string, unknown> | Promise<Record<string, unknown>>;

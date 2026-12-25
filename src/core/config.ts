@@ -138,6 +138,10 @@ export const KV_AGG_LOGS = 'agg_logs';
 export const AGG_LOGS_MAX = 50;
 export const KV_SITE_SNAPSHOT = 'site_snapshot';
 export const KV_DIRTY_MARKER = 'dirty_marker';
+// 下发配置版本戳：任何影响下发正文的管理写入都会刷新它。它参与边缘缓存
+// 与实例内响应缓存的键，因此保存设置后下一次请求就会重新生成配置，
+// 而不是等 TTL、旧正文窗口或客户端缓存过期。
+export const KV_CONFIG_REVISION = 'config_revision';
 
 // 背景设置
 export const KV_BG_SETTINGS = 'bg_settings';

@@ -58,7 +58,7 @@ class MemoryEdgeCache {
 }
 
 const CONFIG_CACHE_PARAM = '__tvbox_edge_cache';
-const CONFIG_CACHE_VERSION = 'v2';
+const CONFIG_CACHE_VERSION = 'v3';
 
 function configCacheKey(url) {
   const key = new URL(url);
@@ -1157,6 +1157,66 @@ async function flush(context) {
       if (originalCaches === undefined) delete global.caches;
       else global.caches = originalCaches;
     }
+  }
+
+  {
+    // 管理端保存设置后版本戳立刻变化：边缘缓存必须换键重建配置，
+    // 而不是在旧键上继续返回旧的下发数量。
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    const now = 5000;
+    let revision = 'rev-1';
+    let calls = 0;
+    let liveCalls = 0;
+    const compute = async () => {
+      calls++;
+      return new Response(configJson('sites-' + revision), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' },
+      });
+    };
+    const liveCompute = async () => {
+      liveCalls++;
+      return new Response('央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Live-Source-State': 'ready',
+        },
+      });
+    };
+    const options = { cache, now: () => now, configRevision: () => revision };
+
+    const first = await serveConfigWithEdgeCache(new Request('https://box.example/'), context, compute, options);
+    assert(await first.text() === configJson('sites-rev-1'),
+      'first config request must deliver the current revision body');
+    const hit = await serveConfigWithEdgeCache(new Request('https://box.example/'), context, compute, options);
+    assert(await hit.text() === configJson('sites-rev-1') && calls === 1,
+      'unchanged revision must keep serving the cached config body');
+
+    revision = 'rev-2';
+    const rebuilt = await serveConfigWithEdgeCache(new Request('https://box.example/'), context, compute, options);
+    assert(await rebuilt.text() === configJson('sites-rev-2'),
+      'a new config revision must not be answered from the previous cache key');
+    assert(calls === 2, 'a new config revision must rebuild the config exactly once; calls=' + calls);
+
+    // 版本戳读取失败时退回不带版本戳的键：仍然能下发，只是没有换键能力。
+    const fallback = await serveConfigWithEdgeCache(
+      new Request('https://box.example/'),
+      context,
+      compute,
+      { cache, now: () => now, configRevision: () => { throw new Error('kv unavailable'); } },
+    );
+    assert(fallback.status === 200 && await fallback.text() === configJson('sites-rev-2'),
+      'a failed revision read must still deliver a config body');
+
+    // 直播入口与配置正文的变化节奏不同，不参与版本戳换键。
+    await serveConfigWithEdgeCache(new Request('https://box.example/live'), context, liveCompute, options);
+    revision = 'rev-3';
+    const liveHit = await serveConfigWithEdgeCache(new Request('https://box.example/live'), context, liveCompute, options);
+    assert(liveHit.status === 200 && liveCalls === 1,
+      'live aggregate cache must ignore the config revision');
   }
 
   console.log('regression: config edge cache checks passed');

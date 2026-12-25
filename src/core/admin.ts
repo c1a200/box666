@@ -934,6 +934,7 @@ const translations = {
     cronEvery1h:'Every 1 hour', cronEvery3h:'Every 3 hours', cronEvery6h:'Every 6 hours',
     cronEvery12h:'Every 12 hours', cronEveryDay:'Once a day',
     save:'Save', saving:'Saving...', saved:'Saved', saveFailed:'Save failed',
+    savedEffective:'Saved and already in effect',
     noHealthData:'No data yet', healthFails:'Fails',
     healthLastOk:'Last OK',
     qualitySchedule:'Search Quality Grading',
@@ -1120,6 +1121,7 @@ const translations = {
     cronEvery1h:'每 1 小时', cronEvery3h:'每 3 小时', cronEvery6h:'每 6 小时',
     cronEvery12h:'每 12 小时', cronEveryDay:'每天一次',
     save:'保存', saving:'保存中...', saved:'已保存', saveFailed:'保存失败',
+    savedEffective:'已保存，立即生效',
     noHealthData:'暂无数据', healthFails:'失败',
     healthLastOk:'最后成功',
     qualitySchedule:'搜索源质量分级',
@@ -2762,7 +2764,7 @@ async function saveSearchQuota(scope) {
       body: JSON.stringify(data),
     });
     if (res.ok) {
-      status.textContent = t('saved');
+      status.textContent = t('savedEffective');
       status.className = 'status-text success';
     } else {
       status.textContent = t('saveFailed');

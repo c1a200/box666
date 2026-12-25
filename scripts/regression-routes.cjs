@@ -537,8 +537,8 @@ async function readSites(response) {
       + first.headers.get('content-length'));
     assert(firstContentLength > firstBody.length,
       'root config content length must count UTF-8 bytes rather than JavaScript characters');
-    assert(first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      'root config must expose the shared client cache policy');
+    assert(first.headers.get('cache-control') === 'no-cache',
+      'root config must require revalidation so saved settings take effect immediately');
     const firstEtag = first.headers.get('etag');
     assert(typeof firstEtag === 'string' && /^"[0-9a-f]{32}"$/.test(firstEtag),
       'root config must expose a stable SHA-256 ETag; got ' + firstEtag);
@@ -563,8 +563,8 @@ async function readSites(response) {
       '304 root config response must not carry a body content length');
     assert(notModified.headers.get('etag') === firstEtag,
       '304 root response must keep its ETag');
-    assert(notModified.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      '304 root response must keep its shared client cache policy');
+    assert(notModified.headers.get('cache-control') === 'no-cache',
+      '304 root response must keep its revalidation policy');
     assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
       '304 response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
 
@@ -575,8 +575,8 @@ async function readSites(response) {
       '/index.json must expose the exact UTF-8 byte length of the startup body');
     assert(index.headers.get('etag') === firstEtag,
       '/index.json must use the same ETag as the root startup body');
-    assert(index.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      '/index.json must expose the same shared client cache policy');
+    assert(index.headers.get('cache-control') === 'no-cache',
+      '/index.json must expose the same revalidation policy');
     assert(index.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
       '/index.json must keep its download header on cached responses');
     const indexNotModified = await tracked.app.request('https://box.example/index.json', {
@@ -593,8 +593,8 @@ async function readSites(response) {
 
     const full = await tracked.app.request('https://box.example/config-full.json');
     assert(full.status === 200, 'full config request should return 200');
-    assert(full.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
-      'full config must expose the shared client cache policy');
+    assert(full.headers.get('cache-control') === 'no-cache',
+      'full config must require revalidation so saved settings take effect immediately');
     const fullEtag = full.headers.get('etag');
     assert(typeof fullEtag === 'string' && /^"[0-9a-f]{32}"$/.test(fullEtag),
       'full config must expose a stable SHA-256 ETag; got ' + fullEtag);
